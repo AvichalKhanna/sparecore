@@ -3,7 +3,7 @@
 <text x="8" y="48" font-family="Segoe UI,system-ui,-apple-system,Helvetica,Arial,sans-serif" font-size="14" fill="#59636e">Tokens written per second, higher is better</text>
 <path d="M123.5 70v124" stroke="#59636e" stroke-opacity=".5"/>
 <text x="112" y="95" text-anchor="end" font-family="Segoe UI,system-ui,-apple-system,Helvetica,Arial,sans-serif" font-size="16" font-weight="700" fill="#1f2328">SpareCore</text>
-<path d="M124 78h526.0a4 4 0 0 1 4 4v16a4 4 0 0 1 -4 4h-526.0z" fill="#b4470f"/>
+<path d="M124 78h526.0a4 4 0 0 1 4 4v16a4 4 0 0 1 -4 4h-526.0z" fill="#1f7a52"/>
 <text x="664.0" y="96" font-family="Segoe UI,system-ui,-apple-system,Helvetica,Arial,sans-serif" font-size="18" font-weight="700" fill="#1f2328">11.5</text>
 <text x="112" y="137" text-anchor="end" font-family="Segoe UI,system-ui,-apple-system,Helvetica,Arial,sans-serif" font-size="16" font-weight="400" fill="#1f2328">llama.cpp</text>
 <path d="M124 120h194.2a4 4 0 0 1 4 4v16a4 4 0 0 1 -4 4h-194.2z" fill="#b8bfc7"/>

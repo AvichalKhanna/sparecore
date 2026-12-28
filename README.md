@@ -1,7 +1,7 @@
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.svg">
-    <img src="assets/logo-light.svg" width="430" alt="SpareCore engine">
+    <img src="assets/logo-light.svg" width="330" alt="SpareCore">
   </picture>
 </p>
 
@@ -13,7 +13,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/AvichalKhanna/sparecore/releases/latest"><img src="https://img.shields.io/github/v/release/AvichalKhanna/sparecore?label=download&color=b4470f" alt="Download"></a>
+  <a href="https://github.com/AvichalKhanna/sparecore/releases/latest"><img src="https://img.shields.io/github/v/release/AvichalKhanna/sparecore?label=download&color=1f7a52" alt="Download"></a>
   <a href="LICENSE"><img src="https://img.shields.io/github/license/AvichalKhanna/sparecore" alt="Apache 2.0 license"></a>
   <img src="https://img.shields.io/badge/Windows-NVIDIA-555" alt="For Windows and NVIDIA cards">
   <a href="https://avichalkhanna.github.io/sparecore/"><img src="https://img.shields.io/badge/website-avichalkhanna.github.io%2Fsparecore-1f6feb" alt="Website"></a>
