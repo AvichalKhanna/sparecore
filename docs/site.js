@@ -67,8 +67,7 @@
       (function tick() { var t = (performance.now() - t0) / 1000, busy = false; panes.forEach(function (p) { if (draw(p, t)) busy = true; }); if (busy) raf = requestAnimationFrame(tick); })();
     }
     /* without motion: the moment SpareCore finishes */
-    if (still || !("IntersectionObserver" in window)) { panes.forEach(function (p) { draw(p, N / 11.5); }); one("#again").hidden = true; return; }
-    one("#again").addEventListener("click", play);
+    if (still || !("IntersectionObserver" in window)) { panes.forEach(function (p) { draw(p, N / 11.5); }); return; }
     new IntersectionObserver(function (es) { if (es[0].isIntersecting && !played) play(); }, { threshold: .4 }).observe(one(".answer"));
   })();
 

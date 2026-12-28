@@ -15,7 +15,7 @@
 <meta name="theme-color" content="#ffffff">
 <link rel="icon" href="favicon.svg" type="image/svg+xml">
 <link rel="preload" href="fonts/geist.woff2" as="font" type="font/woff2" crossorigin>
-<link rel="stylesheet" href="style.css?v=5">
+<link rel="stylesheet" href="style.css?v=6">
 <script type="application/ld+json">
 {"@context":"https://schema.org","@type":"SoftwareApplication","name":"SpareCore","url":"https://avichalkhanna.github.io/sparecore/","image":"https://avichalkhanna.github.io/sparecore/social.png","description":"A free, open source engine that runs large AI models on ordinary Windows laptops.","applicationCategory":"DeveloperApplication","operatingSystem":"Windows 10, Windows 11","license":"https://www.apache.org/licenses/LICENSE-2.0","author":{"@type":"Person","name":"Avichal Khanna"},"sameAs":"https://github.com/AvichalKhanna/sparecore","offers":{"@type":"Offer","price":"0","priceCurrency":"USD"}}
 </script>
@@ -57,7 +57,6 @@
     <div class="pane us" data-rate="11.5"><header><b>SpareCore</b><span><em>0.0</em> s</span></header><p class="ask-line">Why is the sky blue?</p><p class="answer"><span class="on"></span><i></i><span class="off">Sunlight looks white, but it is really a mix of every color. When it reaches the air, it bumps into tiny gas molecules, and they scatter blue light far more than red. That scattered blue reaches your eyes from every part of the sky, so the whole sky looks blue. At sunset the light has to cross much more air. Most of the blue is scattered away before it gets to you, and the reds and oranges are what is left. Violet light scatters even more than blue, but the sun gives off less of it, and our eyes are not as good at seeing it.</span></p><footer><b>11.5</b> tokens a second</footer></div>
     <div class="pane " data-rate="4.3"><header><b>llama.cpp</b><span><em>0.0</em> s</span></header><p class="ask-line">Why is the sky blue?</p><p class="answer"><span class="on"></span><i></i><span class="off">Sunlight looks white, but it is really a mix of every color. When it reaches the air, it bumps into tiny gas molecules, and they scatter blue light far more than red. That scattered blue reaches your eyes from every part of the sky, so the whole sky looks blue. At sunset the light has to cross much more air. Most of the blue is scattered away before it gets to you, and the reds and oranges are what is left. Violet light scatters even more than blue, but the sun gives off less of it, and our eyes are not as good at seeing it.</span></p><footer><b>4.3</b> tokens a second</footer></div>
   </div>
-  <p class="small"><b>About 2.6 times as fast, on the same laptop with the same model.</b> The text is an example, shown at the speeds we measured with Qwen3.6-35B-A3B at 2-bit on a GTX 1650. The time to read the question is not included. <a href="https://github.com/AvichalKhanna/sparecore/blob/main/docs/benchmarks.md">How we measured it</a> <button type="button" class="link" id="again">Play again</button></p>
 </section>
 
 <section id="how" class="wrap mid">
@@ -80,7 +79,7 @@
 <section id="questions" class="wrap mid">
   <h2>Questions</h2>
   <div class="faq">
-    <details><summary>What do I need?</summary><p>A 64-bit Windows 10 or 11 PC with an NVIDIA card (GTX 16 series or newer) and about 2.1 GB of free RAM. For Qwen3.6, you also need an SSD with 25.4 GB free during the setup, and about half of that afterwards.</p></details><details><summary>Will it be 2.6 times as fast on my PC?</summary><p>We don't know yet. The number comes from one laptop and one model. The gain should be largest when the model is much bigger than your memory. <a href="https://github.com/AvichalKhanna/sparecore/issues">Tell us what you get</a>, good or bad.</p></details><details><summary>Does it work on Mac, Linux, AMD or Intel?</summary><p>Not yet. We are working on Linux, Apple Silicon, and Intel and AMD graphics cards.</p></details><details><summary>What is still slow?</summary><p>Reading long prompts, at about 75 tokens a second. A coding agent that opens with thousands of words of instructions can wait over a minute for its first reply. Later replies in the same session start within seconds. This is the next thing we are improving.</p></details><details><summary>Will it wear out my SSD?</summary><p>SSDs wear from writing, and while the model answers, SpareCore only reads it. The large writes happen once per model, when you download and prepare it.</p></details><details><summary>Are the answers as good as with other engines?</summary><p>SpareCore does not change the model. We have not yet compared its answers with llama.cpp's. The default model is a 2-bit version, which is less accurate than larger ones.</p></details>
+    <details><summary>What do I need?</summary><p>A 64-bit Windows 10 or 11 PC with an NVIDIA card (GTX 16 series or newer) and about 2.1 GB of free RAM. For Qwen3.6, you also need an SSD with 25.4 GB free during the setup, and about half of that afterwards.</p></details><details><summary>Will it be 2.6 times as fast on my PC?</summary><p>We don't know yet. We measured it on one laptop with a 4 GB GTX 1650, using Qwen3.6-35B-A3B at 2-bit, and did not count the time to read the question. The side-by-side answers above are an example text, shown at those measured speeds. <a href="https://github.com/AvichalKhanna/sparecore/blob/main/docs/benchmarks.md">How we measured it</a>. The gain should be largest when the model is much bigger than your memory. <a href="https://github.com/AvichalKhanna/sparecore/issues">Tell us what you get</a>, good or bad.</p></details><details><summary>Does it work on Mac, Linux, AMD or Intel?</summary><p>Not yet. We are working on Linux, Apple Silicon, and Intel and AMD graphics cards.</p></details><details><summary>What is still slow?</summary><p>Reading long prompts, at about 75 tokens a second. A coding agent that opens with thousands of words of instructions can wait over a minute for its first reply. Later replies in the same session start within seconds. This is the next thing we are improving.</p></details><details><summary>Will it wear out my SSD?</summary><p>SSDs wear from writing, and while the model answers, SpareCore only reads it. The large writes happen once per model, when you download and prepare it.</p></details><details><summary>Are the answers as good as with other engines?</summary><p>SpareCore does not change the model. We have not yet compared its answers with llama.cpp's. The default model is a 2-bit version, which is less accurate than larger ones.</p></details>
   </div>
 </section>
 
@@ -113,6 +112,6 @@
     <button type="button" class="link js-close">Not now</button>
   </div>
 </dialog>
-<script src="site.js?v=5"></script>
+<script src="site.js?v=6"></script>
 </body>
 </html>
