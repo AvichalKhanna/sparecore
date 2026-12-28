@@ -21,7 +21,7 @@ PYTHON_SHA256 = "52b9775fe08eb7344068fb2ea161482cd78fdccbbe921603271cd60aaaec596
 
 FILES = """
 sparecore.cmd uninstall.ps1 README.md LICENSE NOTICE THIRD_PARTY_NOTICES.md VERSION
-app/cli.py app/chat.py app/profiler.py app/planner.py app/hf_download.py app/catalog.json
+app/cli.py app/chat.py app/profiler.py app/planner.py app/programs.py app/hf_download.py app/catalog.json
 server/openai_server.py server/family_registry.py server/resource_plan.py server/compaction.py server/power.py
 server/audio_dmel.py server/image_engine.py server/v4_dsml.py server/v41_dsml.py
 server/tools/gguf_import.py server/tools/gguf_reader.py

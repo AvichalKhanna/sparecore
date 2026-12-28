@@ -107,7 +107,7 @@ def gpus():
 
 
 def processes():
-    """[{'pid', 'name', 'ram', 'session'}]: every process and the RAM only it holds (Task Manager's number).
+    """[{'pid', 'name', 'ram', 'session', 'parent'}]: every process and the RAM only it holds (Task Manager's number).
     One system call, so protected processes are in it too. [] where Windows does not answer."""
     if not WINDOWS:
         return []
@@ -130,7 +130,8 @@ def processes():
         p = _ProcessInfo.from_buffer(buf, at)
         if p.pid:   # 0 is the idle process
             name = ctypes.wstring_at(p.name.buffer, p.name.length // 2) if p.name.buffer else "System"
-            found.append({"pid": p.pid, "name": name, "ram": p.private_ws, "session": p.session})
+            found.append({"pid": p.pid, "name": name, "ram": p.private_ws, "session": p.session,
+                          "parent": p.parent or 0})
         if not p.next:
             return found
         at += p.next

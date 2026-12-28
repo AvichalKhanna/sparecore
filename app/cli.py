@@ -30,7 +30,8 @@ for _folder in (ROOT / "server" / "tools", ROOT / "server", ROOT / "app"):
 import chat         # noqa: E402
 import hf_download  # noqa: E402
 import planner      # noqa: E402
-import profiler     # noqa: E402
+import profiler
+import programs     # noqa: E402
 
 GB = profiler.GB
 MARK = "sparecore.json"   # written into every model folder this program makes, last
@@ -305,6 +306,9 @@ def resolve(name, args):
 # ------------------------------------------------------------------ running
 def check_fit(facts, args):
     plan = planner.make_plan(facts, profiler.snapshot(), use_gpu=not args.cpu)
+    if plan["short"] and not args.force and not args.dry_run and programs.offer(say):
+        time.sleep(1)   # Windows takes a moment to hand the memory back
+        plan = planner.make_plan(facts, profiler.snapshot(), use_gpu=not args.cpu)
     if not plan["ok"] and not args.force:
         lines = ["This model will not run here right now:"] + [f"  - {p}" for p in plan["problems"]]
         if any("free RAM" in p for p in plan["problems"]):

@@ -29,7 +29,8 @@ ENGINE_ARCHES = ("qwen35moe", "qwen3moe", "qwen3next", "qwen35", "qwen3", "flint
 
 
 class Plan(dict):
-    """ok, problems (why it will not run), warnings, env (settings for the engine), cache_gb, slots, gpu"""
+    """ok, problems (why it will not run), warnings, env (settings for the engine), cache_gb, slots, gpu,
+    short (memory is so low that closing other programs would help)"""
 
 
 def facts_of(reader):
@@ -54,7 +55,7 @@ def facts_of(reader):
 
 def make_plan(facts, snap, use_gpu=True):
     """The settings for this model on this PC; never raises for a PC that is too small, it says so."""
-    problems, warnings, env = [], [], {}
+    problems, warnings, env, short = [], [], {}, False   # short: closing other programs would help
     if facts["arch"] not in ENGINE_ARCHES:
         problems.append(f"this engine does not run the '{facts['arch']}' model family")
     if not snap["cpu"]["avx2"]:
@@ -97,19 +98,22 @@ def make_plan(facts, snap, use_gpu=True):
         slots = min(facts["experts"], int(cache / (facts["layers"] * slot) + 1e-6))
         if free >= need and free - in_ram - cache < min(reserve, RESERVE_GB) - 0.05:
             warnings.append("memory is tight: closing other programs will make it faster")
+            short = True
     else:
         need = in_ram + TIGHT_GB
     need = max(need, dense + embed + 0.3)   # the dense part passes through RAM while the model loads
     if free < need:
         problems.append(f"about {need:.1f} GB of free RAM is needed and {free:.1f} GB is free")
+        short = True
     # Windows promises memory only up to RAM plus page file, and what is on the GPU counts too (measured 29 December
     # 2026: 0.54 GB on the card took 0.54 GB). A page file can grow, so this warns; it does not refuse.
     promised = in_ram + cache + vram * GIB / GB + COMMIT_SPARE_GB
     left = snap["ram"].get("commit_free", 0) / GB
     if 0 < left < promised:
+        short = True
         warnings.append(f"Windows has {left:.1f} GB left to give (RAM plus page file) and this may need {promised:.1f} GB. "
                         "If the model stops, close programs, or free space on the drive that holds the page file")
     if snap["power"]["on_battery"]:
         warnings.append("on battery: plug in for full speed")
     return Plan(ok=not problems, problems=problems, warnings=warnings, env=env, cache_gb=round(cache, 2),
-                slots=slots, gpu=bool(vram), need_ram_gb=round(need, 2), vram_gb=vram)
+                slots=slots, gpu=bool(vram), need_ram_gb=round(need, 2), vram_gb=vram, short=short)

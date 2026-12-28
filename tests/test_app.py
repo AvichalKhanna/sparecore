@@ -24,6 +24,7 @@ import cli            # noqa: E402
 import hf_download    # noqa: E402
 import planner        # noqa: E402
 import profiler       # noqa: E402
+import programs       # noqa: E402
 
 GB, GIB = planner.GB, planner.GIB
 FACTS = {m["id"]: m["facts"] for m in cli.catalog()}
@@ -115,6 +116,52 @@ class Profiler(unittest.TestCase):
         got = profiler.by_program([{"name": "A.exe", "ram": 1, "pid": 1}, {"name": "b.exe", "ram": 5, "pid": 2},
                                    {"name": "a.exe", "ram": 7, "pid": 3}])
         self.assertEqual([(g["name"], g["ram"], g["count"]) for g in got], [("A.exe", 8, 2), ("b.exe", 5, 1)])
+
+
+class Programs(unittest.TestCase):
+    """What is offered for closing when memory is short, and that closing keeps to it."""
+    def offered(self, *rows, me=10):
+        procs = [{"pid": pid, "name": path.rsplit("\\", 1)[-1], "ram": int(ram * GB), "session": session, "parent": parent}
+                 for pid, path, ram, session, parent in rows]
+        paths = {r[0]: r[1] for r in rows}
+        return [(p["name"], len(p["pids"])) for p in
+                programs.closable(procs, me, path_of=lambda pid: paths[pid] if paths[pid][1:2] == ":" else "", windows="C:\\Windows")]
+
+    def test_only_big_programs_of_this_user(self):
+        me = (10, "D:\\app\\python.exe", 0.5, 1, 9)
+        self.assertEqual(self.offered(
+            me, (9, "C:\\Tools\\editor.exe", 2, 1, 8), (8, "C:\\Windows\\explorer.exe", 1, 1, 0),   # started from these
+            (11, "C:\\Tools\\editor.exe", 1, 1, 9),            # the same program as one of those
+            (20, "C:\\Chrome\\chrome.exe", 0.2, 1, 8), (21, "C:\\Chrome\\chrome.exe", 0.2, 1, 20), (22, "C:\\big\\game.exe", 3, 1, 8),
+            (23, "C:\\small\\tray.exe", 0.1, 1, 8), (24, "C:\\Windows\\System32\\big.exe", 2, 1, 8),
+            (25, "C:\\svc\\service.exe", 2, 0, 8), (26, "C:\\other\\user.exe", 2, 2, 8), (27, "hidden.exe", 2, 1, 8),
+            (28, "C:\\Apps\\WindowsTerminal.exe", 1, 1, 8), (29, "C:\\Program Files\\NVIDIA Corporation\\x.exe", 1, 1, 8)),
+            [("game", 1), ("chrome", 2)])
+
+    def test_unclear_answers_close_nothing(self):
+        for answer in ("", "n", "no", "y", "yes", "0", "4", "1 x", "-1", "1 9", "chrome"):
+            self.assertEqual(programs.picked(answer, 3), [], answer)
+        self.assertEqual(programs.picked("3, 1 1", 3), [0, 2])
+        self.assertEqual(programs.picked(" ALL ", 3), [0, 1, 2])
+
+    @unittest.skipUnless(os.name == "nt", "Windows")
+    def test_closes_that_program_only(self):
+        kids = [subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"]) for _ in range(2)]
+        try:
+            path = programs.path_of(kids[0].pid)
+            self.assertTrue(programs.close({"path": "C:\\not\\it.exe", "pids": [kids[0].pid]}))   # that number is another program now
+            self.assertIsNone(kids[0].poll())
+            self.assertTrue(programs.close({"path": path, "pids": [kids[0].pid]}))
+            self.assertIsNotNone(kids[0].wait(5))
+            self.assertIsNone(kids[1].poll())
+        finally:
+            for kid in kids:
+                kid.kill()
+                kid.wait()
+
+    def test_asked_only_when_memory_is_short(self):
+        self.assertFalse(planner.make_plan(FACTS["qwen3.6"], pc(8, total=16))["short"])
+        self.assertTrue(planner.make_plan(FACTS["qwen3.6"], pc(1.0))["short"])
 
 
 class Download(unittest.TestCase):
