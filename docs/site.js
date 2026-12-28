@@ -55,26 +55,35 @@
   all(".js-close").forEach(function (b) { b.addEventListener("click", function () { box.close(); }); });
   box.addEventListener("click", function (e) { if (e.target === box) box.close(); });
 
-  /* soft snap: scrolling is free, but stopping just short of a section, or just past it, glides into line with it */
+  /* menu links and the arrow: stop where no text or box is cut by the bar above or by the bottom of the window */
   (function () {
-    var fits = matchMedia("(min-width: 861px) and (min-height: 560px)"), parts = all("main > section"), NAV = 76;
-    /* the comparison has the same space above it as below it, and stops in the middle of the screen */
-    var show = one("#benchmark");
-    function centre() {
-      var above = parseFloat(getComputedStyle(show).paddingTop), room = innerHeight - NAV - (show.offsetHeight - above);
-      show.style.scrollMarginTop = fits.matches ? Math.round(Math.max(16, room / 2) - above) + "px" : "";
+    var BLOCKS = "main h1, main h2, main h3, main p, .pane, .three > div, .btn, .cmd, .cue, summary";
+    function land(to) {
+      var bar = nav.offsetHeight, view = innerHeight, head = one("h2", to), blocks = [], start = 0;
+      all(BLOCKS).forEach(function (el) {
+        var r = el.getBoundingClientRect(), wait = el.closest(".rise:not(.in)");   /* not risen yet: measure where it will be */
+        if (!r.height || el.closest("dialog, .nav") || el.matches("details:not([open]) p")) return;
+        var y = r.top + scrollY - (wait ? new DOMMatrix(getComputedStyle(wait).transform).m42 : 0);
+        blocks.push([y, y + r.height]); if (el === head) start = y;
+      });
+      var gap = parseFloat(getComputedStyle(to).paddingTop), want = gap;
+      if (to.id === "benchmark") want = Math.max(24, (view - bar - (to.offsetHeight - gap)) / 2);   /* in the middle, when it fits */
+      function cuts(space) {
+        var top = start - space, a = top, b = top - bar + view;   /* just under the bar, and the bottom of the window */
+        return blocks.filter(function (k) { return k[0] < a - 1 && k[1] > a + 1 || k[0] < b - 1 && k[1] > b + 1; }).length;
+      }
+      var best = want, least = cuts(want);
+      for (var d = 2; d <= 130 && least; d += 2) [want - d, want + d].forEach(function (s) { if (s < 24 || s > 190) return; var c = cuts(s); if (c < least) { least = c; best = s; } });
+      return Math.max(0, Math.round(start - best - bar));
     }
-    centre(); addEventListener("resize", centre); if (document.fonts) document.fonts.ready.then(centre);
-    function settle() {
-      if (!fits.matches || box.open || scrollY < 2 || innerHeight + scrollY > document.documentElement.scrollHeight - 3) return;
-      var at = 0, off = 1e9;
-      parts.forEach(function (p, i) { var d = p.getBoundingClientRect().top - NAV - (parseFloat(getComputedStyle(p).scrollMarginTop) || 0); if (Math.abs(d) < Math.abs(off)) { off = d; at = i; } });
-      /* always less than one wheel step, so a step never springs back; gentler among the shorter sections */
-      if (Math.abs(off) > 1 && Math.abs(off) <= (at < 2 ? 90 : 45)) scrollTo({ top: scrollY + off, behavior: still ? "auto" : "smooth" });
-    }
-    var timer = 0;
-    if ("onscrollend" in window) addEventListener("scrollend", function () { clearTimeout(timer); timer = setTimeout(settle, 120); });
-    addEventListener("scroll", function () { clearTimeout(timer); if (!("onscrollend" in window)) timer = setTimeout(settle, 200); }, { passive: true });
+    all('.nav nav a, .cue').forEach(function (a) {
+      a.addEventListener("click", function (e) {
+        var to = one(a.getAttribute("href")); if (!to) return;
+        e.preventDefault(); history.replaceState(null, "", a.getAttribute("href"));
+        to.tabIndex = -1; to.focus({ preventScroll: true });
+        scrollTo({ top: land(to), behavior: still ? "auto" : "smooth" });
+      });
+    });
   })();
 
   /* sections rise gently as they come into view */

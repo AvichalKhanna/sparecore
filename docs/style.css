@@ -5,7 +5,7 @@
 :root[data-theme="dark"] { color-scheme: dark; --bg: #0e0f11; --veil: rgba(14,15,17,.86); --ink: #f4f4f6; --text: #a9a9b3; --line: #292a2f; --soft: #191a1d; --green: #34c98a; --deep: #5adba4; --gpu: #f4f4f6; --ram: #34c98a; --ssd: #2f7d5b; --on: #111214; --hover: #d6d6dc; --edge: #55565e; --press: #232428; }
 :root[data-theme="dark"] .on-light, :root:not([data-theme="dark"]) .on-dark { display: none; }
 * { box-sizing: border-box; }
-html { scroll-behavior: smooth; scroll-padding-top: 40px; -webkit-text-size-adjust: 100%; }
+html { scroll-behavior: smooth; scroll-padding-top: 76px; -webkit-text-size-adjust: 100%; }
 body { margin: 0; background: var(--bg); color: var(--ink); font: 17px/1.65 Geist, "Segoe UI", system-ui, sans-serif; -webkit-font-smoothing: antialiased; }
 h1, h2, h3, p, pre { margin: 0; }
 h1, h2, h3 { font-weight: 600; letter-spacing: -.03em; line-height: 1.15; text-wrap: balance; }
@@ -57,7 +57,7 @@ section.show { max-width: 1120px; } .show h2, .show .sub { text-align: center; }
 .ask-line { align-self: flex-end; margin: 14px 0 14px; padding: 7px 16px; border-radius: 16px 16px 4px 16px; background: var(--soft); font-size: 16px; }
 .answer { position: relative; font-size: 16px; line-height: 1.7; } .off { visibility: hidden; } /* the whole answer, unseen, holds the height */ .now { position: absolute; inset: 0; } .answer i { display: inline-block; width: 2px; height: 1.05em; margin: 0 -1px; vertical-align: -.17em; background: var(--green); } .done .answer i { visibility: hidden; }
 .pane footer { border: 0; margin-top: auto; padding-top: 20px; font-size: 16px; } .pane footer b { font-size: 30px; font-weight: 600; letter-spacing: -.03em; color: var(--ink); margin-right: 4px; } .us footer b { color: var(--deep); }
-.three { display: grid; grid-template-columns: repeat(3, 1fr); gap: 56px; margin-top: 64px; } .three i { display: block; width: 14px; height: 14px; margin-bottom: 22px; }
+.three { display: grid; grid-template-columns: repeat(3, 1fr); gap: 24px; margin-top: 44px; } .three > div { border: 1px solid var(--line); border-radius: 20px; padding: 32px 30px 34px; } .three i { display: block; width: 14px; height: 14px; margin-bottom: 22px; }
 h3 { font-size: 20px; letter-spacing: -.02em; } .three p, .why p { margin-top: 10px; color: var(--text); }
 .why { display: grid; grid-template-columns: 1fr 1fr; gap: 56px 72px; margin-top: 64px; } .why > div { display: flex; gap: 20px; }
 .ic { flex: none; width: 26px; height: 26px; margin-top: -1px; fill: none; stroke: var(--green); stroke-width: 1.700; stroke-linecap: round; stroke-linejoin: round; }
@@ -74,15 +74,14 @@ dialog h2 { font-size: 27px; margin-top: 14px; } dialog p { text-wrap: balance; 
 .close { position: absolute; top: 16px; right: 16px; width: 40px; height: 40px; border: 0; border-radius: 50%; background: none; font-size: 26px; line-height: 1; color: var(--text); cursor: pointer; } .close:hover { background: var(--soft); }
 
 .rise { opacity: 0; transform: translateY(18px); transition: opacity .8s ease, transform .8s cubic-bezier(.2,.7,.2,1); } .rise.in { opacity: 1; transform: none; }
-@media (max-width: 860px) { .panes { grid-template-columns: 1fr; } .nav nav { display: none; } .stars { margin-left: auto; } .three { grid-template-columns: 1fr; gap: 44px; } .three i { margin-bottom: 16px; } }
+@media (max-width: 860px) { .panes { grid-template-columns: 1fr; } .nav nav { display: none; } .stars { margin-left: auto; } .three { grid-template-columns: 1fr; gap: 16px; } .three i { margin-bottom: 16px; } }
 @media (max-width: 640px) { .hero .or, .hero .cmd { display: none; } .hero { min-height: calc(100vh - 66px); min-height: calc(100svh - 66px); } .wrap { padding: 0 22px; } .nav .wrap { height: 66px; gap: 10px; } .logo img { height: 34px; } .nav .btn { display: none; } .why { grid-template-columns: 1fr; gap: 40px; } .pane { padding: 22px; } .us { padding: 21px; } .cmd code { padding-left: 16px; } dialog { padding: 40px 24px 30px; } }
-/* where the menu links and the soft snap in site.js stop: the heading a little below the bar */
-@media (min-width: 861px) { html { scroll-padding-top: 76px; } section.mid:not(.show), section.end { scroll-margin-top: -36px; } }
+section:focus { outline: none; }
 /* short laptop windows: the first two screens each still fit in one */
 @media (max-height: 800px) and (min-width: 861px) {
   .hero { min-height: calc(100vh - 76px); min-height: calc(100svh - 76px); padding: 16px 0 84px; } h1 { font-size: 52px; } .hero .lead { margin-top: 18px; font-size: 19px; } .hero .get { margin-top: 28px; } .hero .or { margin: 14px 0 8px; } .hero .small { margin-top: 14px; } .hero .btn { height: 50px; } .cmd code { padding-top: 11px; padding-bottom: 11px; } .cue { bottom: 12px; }
   .show h2 { font-size: 36px; } .show .sub { margin: 10px auto 0; font-size: 17px; line-height: 1.5; max-width: 800px; } .panes { margin-top: 24px; } .pane { padding: 19px 25px 16px; } .us { padding: 18px 24px 15px; }
   .ask-line { margin: 6px 0 10px; padding: 5px 14px; font-size: 15px; } .answer { font-size: 15px; line-height: 1.55; } .pane footer { padding-top: 10px; font-size: 15px; } .pane footer b { font-size: 26px; }
-  .three, .why { margin-top: 40px; } .why { row-gap: 34px; } .faq { margin-top: 20px; } summary { padding: 17px 0; font-size: 18px; }
+  .why { margin-top: 40px; } .why { row-gap: 34px; } .faq { margin-top: 20px; } summary { padding: 17px 0; font-size: 18px; }
 }
 @media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto; } .cue svg { animation: none; } .rise { opacity: 1; transform: none; transition: none; } }
