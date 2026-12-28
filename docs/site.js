@@ -92,7 +92,7 @@
     all("section.mid > *, .end > *").forEach(function (el) { el.classList.add("rise"); seen.observe(el); });
   }
 
-  /* the same example answer, written at each engine's measured speed: 128 tokens, so SpareCore needs 11.1 s */
+  /* the same example answer, written at each engine's measured speed: 128 tokens, so SpareCore needs 10.6 s */
   (function () {
     var panes = all(".pane"), N = 128, raf = 0, again = 0, text = one(".off", panes[0]).textContent;
     function draw(pane, t) {
@@ -109,7 +109,7 @@
     }
     function stop() { cancelAnimationFrame(raf); clearTimeout(again); raf = again = 0; }
     /* without motion: the moment SpareCore finishes */
-    if (still || !("IntersectionObserver" in window)) { panes.forEach(function (p) { draw(p, N / 11.5); }); return; }
+    if (still || !("IntersectionObserver" in window)) { panes.forEach(function (p) { draw(p, N / 12.1); }); return; }
     new IntersectionObserver(function (es) { var e = es[es.length - 1]; if (!e.isIntersecting) stop(); else if (e.intersectionRatio >= .4 && !raf && !again) play(); }, { threshold: [0, .4] }).observe(one(".answer"));
   })();
 

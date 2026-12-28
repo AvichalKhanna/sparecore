@@ -13,7 +13,7 @@
   <a href="https://github.com/AvichalKhanna/sparecore/stargazers"><img src="https://img.shields.io/github/stars/AvichalKhanna/sparecore" alt="GitHub stars"></a>
 </p>
 
-SpareCore is a free, open source engine that runs large AI models on ordinary Windows laptops. It shares the model between your graphics card, RAM and SSD, so a model can run even when it is too big for your memory. It works on your own computer, so your chats stay there.
+SpareCore is a free, open source engine that runs large AI models on ordinary Windows laptops. It is built for small PCs. It shares the model between your graphics card, RAM and SSD, so a model can run even when it is too big for your memory. It works on your own computer, so your chats stay there.
 
 ⭐ **Good AI shouldn't need an expensive PC. If you agree, star this repo** and help more people find SpareCore.
 
@@ -39,10 +39,10 @@ Prefer a file? [Download the zip](https://github.com/AvichalKhanna/sparecore/rel
 
 ## Benchmarks
 
-**About 2.6 times as fast as llama.cpp** at writing answers, with the same model on the same laptop.
+**A 35B model at 12 to 16 tokens a second, on a laptop with a 4 GB GTX 1650 and 8 GB of RAM.** That is 2.8 times as fast as llama.cpp with both held to 2.5 GB of RAM, and 2.0 times with no limit. Both ran on their default settings.
 
 <p align="center">
-  <img src="assets/speed.svg" width="700" alt="Tokens written per second on the same laptop: SpareCore 11.5, llama.cpp 4.3, Colibri 3.5">
+  <img src="assets/speed.svg" width="700" alt="Tokens written per second, both on default settings. Held to 2.5 GB of RAM: SpareCore 12.1, llama.cpp 4.4. No RAM limit: SpareCore 15.8, llama.cpp 7.8">
 </p>
 
 This is one laptop and one model, so yours will give other numbers. [How we measured it](docs/benchmarks.md)
@@ -137,7 +137,7 @@ Experimental means it should run, but we have not checked its answers and speed.
 ## Questions
 
 <details>
-<summary><b>Will it be 2.6 times as fast on my PC?</b></summary>
+<summary><b>Will it be 2.8 times as fast on my PC?</b></summary>
 
 We don't know yet. The gain should be largest when the model is much bigger than your memory. [Tell us what you get](https://github.com/AvichalKhanna/sparecore/issues), good or bad.
 
