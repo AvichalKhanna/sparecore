@@ -55,13 +55,17 @@ class Stream:
             response = self.connection.getresponse()
             if response.status != 200:
                 raise Refused(json.loads(response.read())["error"]["message"])
+            whole = False
             for line in response:
                 line = line.decode("utf-8", "replace").strip()
+                whole = whole or line == "data: [DONE]"
                 if line.startswith("data:") and line != "data: [DONE]":
                     event = json.loads(line[5:])
                     if event.get("error"):
                         raise Refused(event["error"].get("message") or "the engine reported an error")
                     self.events.put(event)
+            if not whole:
+                raise Refused("the engine stopped in the middle of the reply")
             self.events.put(None)
         except Exception as error:   # handed to the thread that shows it
             self.events.put(error)
@@ -117,6 +121,8 @@ def reply(port, model, talk, out):
     finally:
         if stream:
             stream.stop()
+    if not answer.strip() and not thinking:
+        out.write("(the model ended its reply without saying anything)")
     count = usage.get("completion_tokens") or 0
     if count > 1 and last > first:
         out.write(f"\n  ({count} tokens, {(count - 1) / (last - first):.1f} a second, {first - begin:.1f} s to the first)\n")
@@ -125,7 +131,8 @@ def reply(port, model, talk, out):
     return answer
 
 
-def talk_to(port, model, out=None):
+def talk_to(port, model, out=None, why=None):
+    """why: called after a reply that failed; what the engine's log says about it, or an empty string."""
     out = out or sys.stdout
     out.write(f"\nTalking to {model}, on this PC only. /help shows the commands, /exit leaves.\n")
     talk = []
@@ -148,6 +155,8 @@ def talk_to(port, model, out=None):
                 answer = reply(port, model, talk, out)
             except (Refused, OSError) as error:
                 out.write(f"\n  No reply: {error}\n")
+                if why and (reason := why()):
+                    out.write(f"  {reason}\n")
                 talk.pop()
                 if running_model(port) is None:
                     out.write("  The model is no longer running.\n")

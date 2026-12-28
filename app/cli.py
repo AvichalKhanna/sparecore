@@ -387,6 +387,20 @@ def log_tail(path, lines=12):
         return ""
 
 
+def why_it_stopped(log, start=0):
+    """What a person can do about an engine that stopped, from what its log says since the byte start."""
+    try:
+        with open(log, "rb") as f:
+            f.seek(start)
+            text = f.read().decode("utf-8", "replace")
+    except OSError:
+        return ""
+    if re.search(r"\bOOM\b|out of memory|cannot allocate|paging file", text, re.I):
+        return ("The engine ran out of memory. Close other programs, or free space on the drive that holds the Windows "
+                "page file, then start again.")
+    return f"The engine's log is {log}" if "exited unexpectedly" in text else ""
+
+
 def tie_to_this_program(server):
     """Windows: the server, and the engine it starts, end with this program even when it is killed. Returns a handle
     that has to stay open; None where it does not work, which only loses this safety net."""
@@ -443,7 +457,12 @@ def chat_command(args):
             if server.poll() is not None:
                 raise Stop(f"{name} did not start. The end of {log}:\n{log_tail(log)}")
             time.sleep(0.5)
-        chat.talk_to(args.port, model)
+        seen = [log.stat().st_size]
+
+        def why():
+            start, seen[0] = seen[0], log.stat().st_size
+            return why_it_stopped(log, start)
+        chat.talk_to(args.port, model, why=why)
     finally:
         say("Stopping the model...")
         stop_server(server)

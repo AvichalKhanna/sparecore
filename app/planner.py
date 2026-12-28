@@ -21,6 +21,7 @@ RESERVE_GB = 1.0          # left free for Windows and other programs, at least
 RESERVE_SHARE = 0.08      # of all RAM, on bigger PCs
 TIGHT_GB = 0.45           # below this Windows starts paging the cache out (measured)
 VRAM_KEPT_GIB = 1.5       # of the free VRAM: the conversation, staging buffers and the display
+COMMIT_SPARE_GB = 0.9     # beyond the cache and the GPU's part: the conversation, the CUDA context, and some room
 VRAM_LEAST_GIB = 0.8      # below this the GPU is not worth starting
 MIN_COMPUTE = 7.5         # GTX 16 series; the shipped GPU code has nothing older
 
@@ -101,6 +102,13 @@ def make_plan(facts, snap, use_gpu=True):
     need = max(need, dense + embed + 0.3)   # the dense part passes through RAM while the model loads
     if free < need:
         problems.append(f"about {need:.1f} GB of free RAM is needed and {free:.1f} GB is free")
+    # Windows promises memory only up to RAM plus page file, and what is on the GPU counts too (measured 29 December
+    # 2026: 0.54 GB on the card took 0.54 GB). A page file can grow, so this warns; it does not refuse.
+    promised = in_ram + cache + vram * GIB / GB + COMMIT_SPARE_GB
+    left = snap["ram"].get("commit_free", 0) / GB
+    if 0 < left < promised:
+        warnings.append(f"Windows has {left:.1f} GB left to give (RAM plus page file) and this may need {promised:.1f} GB. "
+                        "If the model stops, close programs, or free space on the drive that holds the page file")
     if snap["power"]["on_battery"]:
         warnings.append("on battery: plug in for full speed")
     return Plan(ok=not problems, problems=problems, warnings=warnings, env=env, cache_gb=round(cache, 2),

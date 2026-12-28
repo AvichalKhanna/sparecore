@@ -10428,6 +10428,13 @@ class APIHandler(BaseHTTPRequestHandler):
                     self.wfile.flush()
                 except OSError:
                     pass
+            elif urlsplit(self.path).path in ("/v1/chat/completions", "/v1/completions"):
+                # SpareCore: OpenAI clients read an `error` object in the stream; a bare close looks like an empty answer
+                try:
+                    self.wfile.write(f"data: {json.dumps(self.error_body(error), ensure_ascii=False)}\n\n".encode())
+                    self.wfile.flush()
+                except OSError:
+                    pass
             return
         self.send_json(error.status, self.error_body(error), request_id, error.headers)
 

@@ -82,6 +82,14 @@ class Planner(unittest.TestCase):
         snap["gpus"].append({"name": "b", "total": 12 * GIB, "free": 11 * GIB, "compute": 8.9, "driver": "1"})
         self.assertEqual(planner.make_plan(FACTS["qwen3.6"], snap)["env"]["COLI_GPUS"], "1")
 
+    def test_warns_when_windows_cannot_promise_enough(self):
+        """29 December 2026: 3.3 GB left to give, 2.3 GB of it for the GPU, and the engine stopped at every message."""
+        snap = pc(2.6)
+        for left, warned in ((0, False), (3.3, True), (9, False)):   # 0: not known
+            snap["ram"]["commit_free"] = int(left * GB)
+            plan = planner.make_plan(FACTS["qwen3-coder"], snap)
+            self.assertEqual(any("left to give" in w for w in plan["warnings"]), warned, left)
+
     def test_unknown_family_and_old_processor(self):
         self.assertFalse(planner.make_plan({**FACTS["qwen3.6"], "arch": "llama"}, pc(8))["ok"])
         self.assertFalse(planner.make_plan(FACTS["qwen3.6"], pc(8, avx2=False))["ok"])
@@ -209,7 +217,7 @@ class Chat(unittest.TestCase):
     """Against a server on this PC that answers like the engine's."""
     def setUp(self):
         test = self
-        self.seen, self.fail = [], None
+        self.seen, self.fail, self.events, self.end = [], None, None, b"data: [DONE]\n\n"
 
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_GET(self):
@@ -219,9 +227,9 @@ class Chat(unittest.TestCase):
                 test.seen.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
                 if test.fail:
                     return self.answer(400, json.dumps({"error": {"message": test.fail}}).encode())
-                events = [{"choices": [{"delta": {"reasoning_content": "hmm"}}]}, {"choices": [{"delta": {"content": "caf"}}]},
+                events = test.events if test.events is not None else [{"choices": [{"delta": {"reasoning_content": "hmm"}}]}, {"choices": [{"delta": {"content": "caf"}}]},
                           {"choices": [{"delta": {"content": "\u00e9"}}]}, {"choices": [], "usage": {"completion_tokens": 3}}]
-                self.answer(200, b"".join(b"data: " + json.dumps(e).encode() + b"\n\n" for e in events) + b"data: [DONE]\n\n")
+                self.answer(200, b"".join(b"data: " + json.dumps(e).encode() + b"\n\n" for e in events) + test.end)
 
             def answer(self, code, body):
                 self.send_response(code)
@@ -265,6 +273,26 @@ class Chat(unittest.TestCase):
         self.assertIn("No reply: prompt too long", self.type("one"))
         self.type("two")
         self.assertEqual(len(self.seen[-1]["messages"]), 1)
+
+    def test_engine_that_dies_is_not_an_empty_answer(self):
+        started = {"choices": [{"delta": {"role": "assistant", "content": ""}}]}
+        self.end = b""
+        self.events = [started]                                         # the connection just closes
+        self.assertIn("No reply: the engine stopped in the middle", self.type("one"))
+        self.events = [started, {"error": {"message": "engine gone"}}]    # the server says why
+        self.assertIn("No reply: engine gone", self.type("one"))
+
+    def test_silent_model_is_said(self):
+        self.events = [{"choices": [{"delta": {"content": ""}, "finish_reason": "stop"}]}]
+        self.assertIn("without saying anything", self.type("one"))
+
+    def test_reason_from_the_log(self):
+        with tempfile.TemporaryDirectory() as folder:
+            log = Path(folder) / "engine.log"
+            log.write_text("Error: OOM allocating slot weights\n", encoding="utf-8")
+            self.assertIn("ran out of memory", cli.why_it_stopped(log))
+            self.assertEqual(cli.why_it_stopped(log, log.stat().st_size), "")
+            self.assertEqual(cli.why_it_stopped(Path(folder) / "none"), "")
 
     def test_nothing_running(self):
         with socket.socket() as s:
