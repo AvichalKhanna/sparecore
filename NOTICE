@@ -38,7 +38,7 @@ in src/ggml_quants.h and the Windows power setting in src/omp_tune.h).
 Files added by SpareCore engine:
   src/gpu_awake.h, src/mine_*.h, src/mine_kvq.cuh,
   src/sparecore_defaults.h, app/, tests/, tools/, build.bat, start.py, sparecore.cmd,
-  install.ps1, uninstall.ps1, docs/, README.md
+  install.ps1, uninstall.ps1, docs/, assets/, README.md
   (app/hf_download.py is cut down from colibri's setup_download.py)
 
 All other source files are colibri's, unchanged. src/omp_spin.c comes from a newer colibri

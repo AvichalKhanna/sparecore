@@ -1,164 +1,208 @@
-# SpareCore engine
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.svg">
+    <img src="assets/logo-light.svg" width="430" alt="SpareCore engine">
+  </picture>
+</p>
 
-Runs a mixture-of-experts model that is bigger than your graphics card and your free RAM, on a laptop. The dense
-part and some of the experts sit in VRAM, more experts sit in a small RAM cache, and the rest are read from the SSD
-as they are needed. Chat with it in the terminal, or connect your tools to its OpenAI-compatible endpoint.
+<h3 align="center">Run a 35B model on a laptop with a 4 GB graphics card.</h3>
 
-**It writes about 2.6 times as fast as llama.cpp** with Qwen3.6-35B-A3B (2-bit) on a laptop with a 4 GB GTX 1650 and
-2.7 GB of free RAM: 11.5 tokens a second against 4.3. That is one PC, one model and two runs; see
-[Measured speed](#measured-speed) for how. Reading long prompts is still slow, see [Working on](#working-on).
+<p align="center">
+  <a href="#install"><b>Install</b></a> · <a href="#use-it">Use it</a> · <a href="#models">Models</a> ·
+  <a href="#connect-your-tools">Tools</a> · <a href="#working-on">Working on</a> · <a href="#questions">Questions</a>
+</p>
 
-It is a modified version of [Colibri](https://github.com/JustVugg/colibri) (Apache 2.0). See `NOTICE`.
+<p align="center">
+  <a href="https://github.com/AvichalKhanna/sparecore/releases/latest"><img src="https://img.shields.io/github/v/release/AvichalKhanna/sparecore?label=download&color=b4470f" alt="Download"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/AvichalKhanna/sparecore" alt="Apache 2.0 license"></a>
+  <img src="https://img.shields.io/badge/Windows-NVIDIA-555" alt="For Windows and NVIDIA cards">
+  <a href="https://avichalkhanna.github.io/sparecore/"><img src="https://img.shields.io/badge/website-avichalkhanna.github.io%2Fsparecore-1f6feb" alt="Website"></a>
+</p>
 
-Created by Avichal Khanna, based on Colibri.
+SpareCore is an open source engine for AI models that are bigger than your graphics card and your free RAM together. A
+mixture-of-experts model uses only a few of its parts for each word. SpareCore keeps the busiest ones on the graphics
+card and in RAM, and reads the others from the SSD when they are needed.
 
-Tested so far: Windows 11, a 4 GB NVIDIA GTX 1650, and one model, Qwen3.6-35B-A3B (UD-Q2_K_XL). Text only.
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/speed-dark.svg">
+    <img src="assets/speed-light.svg" width="740" alt="Tokens written per second on the same laptop: SpareCore 11.5, llama.cpp 4.3, Colibri 3.5">
+  </picture>
+</p>
+
+**About 2.6 times as fast as llama.cpp at writing**, on the one laptop we tested. [How it was measured](docs/benchmarks.md)
 
 ## Install
 
-You need 64-bit Windows 10 or 11, a processor with AVX2, and an NVIDIA card (GTX 16 series or newer) with its driver.
-Nothing else: Python and the CUDA runtime come with it. In PowerShell:
+In PowerShell:
 
-    irm https://raw.githubusercontent.com/AvichalKhanna/sparecore/main/install.ps1 | iex
+```powershell
+irm https://raw.githubusercontent.com/AvichalKhanna/sparecore/main/install.ps1 | iex
+```
 
-It installs for your user only, without admin rights, and checks the download's SHA-256. If you would rather not run
-a script from the internet, take the zip from the Releases page, unpack it, and use `sparecore.cmd` in it. The
-programs are not signed, so Windows may warn you about them.
+Then open a new terminal and start talking:
 
-Then open a new terminal and start with `sparecore chat qwen3.6`. It downloads 12.6 GB and needs 25.4 GB of free disk
-space while it prepares the model. To only check that everything works, `sparecore chat qwen3-0.6b` is 0.4 GB.
+```powershell
+sparecore chat qwen3.6
+```
 
-## Use
+It asks before it downloads the model (12.6 GB). To try the install with something small first, use
+`sparecore chat qwen3-0.6b` (0.4 GB).
 
-    sparecore list                    the models it can download, and whether they fit this PC right now
-    sparecore chat qwen3.6            download (it asks first), prepare, start, and talk to it in this window
-    sparecore run qwen3.6             the same without the chat: an address for your tools
-    sparecore run D:\my-model.gguf    a GGUF file you already have (for a split model, any one of its parts)
-    sparecore status                  free RAM and GPU memory, and the programs using the most RAM
-    sparecore remove qwen3.6          delete a downloaded model
-    sparecore models E:\models        keep models in another folder
+No admin rights, and no Python or CUDA to set up. Prefer a file? **[Download the zip](https://github.com/AvichalKhanna/sparecore/releases/latest)**, unpack it
+and run `sparecore.cmd`. The programs are not signed yet, so Windows may warn you.
 
-Before it starts, it looks at the RAM and GPU memory that are free and picks the engine's memory settings from them.
-If the model does not fit, it says what is missing. `--dry-run` shows the settings without starting.
+### What you need
 
-A mixture-of-experts model is rewritten once so that each expert is one read from the SSD instead of three. The
-weights are copied as they are. While that happens it needs about twice the model's size in free disk space
-(Qwen3.6: 25.4 GB), and afterwards once. A large part of the speed comes from this step; `--link` skips it.
+| | |
+|---|---|
+| **System** | 64-bit Windows 10 or 11 |
+| **Graphics card** | NVIDIA, GTX 16 series or newer |
+| **Processor** | with AVX2 |
+| **Free RAM** | about 2.1 GB when it starts. On an 8 GB PC, close your browser first |
+| **SSD** | for Qwen3.6, 25.4 GB free during setup and about half of that afterwards |
 
-`sparecore chat` stops the model when you leave, unless `sparecore run` had started it in another window. When a
-conversation outgrows the context, the model summarizes the oldest messages.
+## Why SpareCore
 
-The endpoint is `http://127.0.0.1:8080/v1`. Any tool that takes an OpenAI-compatible base URL can use it. If the tool
-insists on an API key, type anything. The model name is shown when it is ready.
+- **Made for small PCs.** Built and tuned on a laptop with 4 GB of video memory and 8 GB of RAM.
+- **Sets itself up.** It looks at the memory that is free and picks the settings. If a model does not fit, it says what is missing.
+- **Arranged for your SSD.** It rewrites a model once, so each expert is one read instead of three. The weights stay the same.
+- **Works with your tools.** It has an OpenAI-compatible address, so opencode and similar apps can use it.
+- **Private and free.** The model runs on your PC and answers only your PC. Apache 2.0.
 
+## Use it
+
+| Command | What it does |
+|---|---|
+| `sparecore chat qwen3.6` | talk to the model in this window |
+| `sparecore run qwen3.6` | start it for your tools |
+| `sparecore run D:\my-model.gguf` | use a GGUF file you already have |
+| `sparecore list` | show the models, and whether they fit this PC right now |
+| `sparecore status` | show free memory and what is using it |
+| `sparecore remove qwen3.6` | delete a downloaded model |
+| `sparecore models E:\models` | keep models on another drive |
+
+<details>
+<summary><b>More options</b></summary>
+
+- `--ctx 16384` sets the context length in tokens. The default is 8192 on the tested PC.
 - `--port 9000` uses another port.
-- `--ctx 16384` sets the context length in tokens. The default is 8192 on the tested PC, which is too short for most
-  coding agents, so use 16384 or more for them.
-- A long first prompt is slow, about 75 tokens a second on the tested PC. The coding agent opencode opens every new
-  session with about 7,400 tokens of instructions, so its first reply took about 100 seconds. After that the replies
-  in the same session began within 2 to 7 seconds, because the engine keeps what it has already read.
-- The endpoint answers this PC only. Ctrl+C stops it.
+- `--dry-run` shows the settings without starting.
+- `--link` skips the rewriting step. It saves disk space, but a large part of the speed comes from that step.
+- For a model split into several files, give any one of them.
+- Ctrl+C stops a reply in the chat, and stops the model in `sparecore run`.
+
+Every engine setting is in [docs/settings.md](docs/settings.md).
+
+</details>
 
 ## Models
 
-| Family | Status |
-|---|---|
-| Qwen3.6 and Qwen3.5 MoE | Qwen3.6-35B-A3B checked by us; others experimental |
-| Qwen3 MoE, Qwen3-Coder, Qwen3-Next, Qwen3-Coder-Next | experimental |
-| Dense Qwen3, Qwen3.5 and Qwen3.8-27B, Flint, Muse Spark, LFM3 (text) | experimental |
+| Name | Model | Download | Good for | Status |
+|---|---|---|---|---|
+| `qwen3.6` | Qwen3.6-35B-A3B, 2-bit | 12.6 GB | chat, thinking and tools | **tested** |
+| `qwen3-coder` | Qwen3-Coder-30B-A3B, 3-bit | 14.7 GB | code and tools | experimental |
+| `qwen3-30b` | Qwen3-30B-A3B, 3-bit | 14.7 GB | chat | experimental |
+| `qwen3-coder-next` | Qwen3-Coder-Next-80B-A3B, 2-bit | 26.8 GB | code and tools | experimental |
+| `qwen3-0.6b` | Qwen3-0.6B, 4-bit | 0.4 GB | checking that the install works | experimental |
 
-Experimental means that the engine supports it and we have not checked its output and speed on a full model. The
-speedups are for mixture-of-experts models; a dense model has to fit in your memory and gains little here.
+Experimental means that the engine supports it, but we have not checked its answers and speed.
 
-opencode, in `opencode.json`:
+<details>
+<summary><b>Your own GGUF files</b></summary>
 
-    {
-      "provider": {
-        "sparecore": {
-          "npm": "@ai-sdk/openai-compatible",
-          "options": { "baseURL": "http://127.0.0.1:8080/v1", "apiKey": "local" },
-          "models": { "MODEL_NAME": { "tool_call": true } }
-        }
-      },
-      "model": "sparecore/MODEL_NAME"
+These families should load. Only Qwen3.6-35B-A3B has been checked at full size.
+
+- **Mixture of experts:** Qwen3.6, Qwen3.5, Qwen3, Qwen3-Coder, Qwen3-Next, Qwen3-Coder-Next
+- **Dense:** Qwen3, Qwen3.5, Qwen3.8-27B, Flint, Muse Spark, LFM3 (text)
+
+A dense model has to fit in your memory, and gains little here.
+
+</details>
+
+## Connect your tools
+
+`sparecore run qwen3.6` shows an address and the model's name. Give both to any app that accepts an OpenAI-compatible
+address. If it insists on an API key, type anything.
+
+<details>
+<summary><b>opencode</b></summary>
+
+Start the model with `sparecore run qwen3.6 --ctx 16384`, then put this in `opencode.json`, with the model name it shows:
+
+```json
+{
+  "provider": {
+    "sparecore": {
+      "npm": "@ai-sdk/openai-compatible",
+      "options": { "baseURL": "http://127.0.0.1:8080/v1", "apiKey": "local" },
+      "models": { "MODEL_NAME": { "tool_call": true } }
     }
+  },
+  "model": "sparecore/MODEL_NAME"
+}
+```
+
+opencode opens each session with about 7,400 tokens of instructions, so the first reply took about 100 seconds on the
+tested laptop. Later replies in the same session began within 2 to 7 seconds.
+
+</details>
 
 ## Working on
 
-- **Reading prompts faster.**
-- **A better KV cache**: smaller, and kept between sessions, so that a new session does not start over.
-- **Linux.**
-- **Apple Silicon**, with Metal.
-- **Intel and AMD graphics cards**, with Vulkan.
-- Checking more models, and more PCs.
+- [ ] **Reading long prompts faster.** It reads about 75 tokens a second today.
+- [ ] **A better KV cache**, smaller and kept between sessions
+- [ ] **Linux**
+- [ ] **Apple Silicon**, with Metal
+- [ ] **Intel and AMD graphics cards**, with Vulkan
+- [ ] **More tested models and PCs**
 
-None of these work yet. This version is for Windows and NVIDIA cards.
+## Questions
 
-## Build it yourself
+### How can it run a model that doesn't fit in my memory?
 
-You need MSYS2 with mingw-w64 GCC, the NVIDIA CUDA Toolkit 12.x, Visual Studio 2022 with the C++ tools, and
-Python 3.10 or newer (no extra packages). `build.bat` puts the programs in `build\`, compiled for this PC's processor;
-`sparecore.cmd` then runs from the source folder. If GCC is not on your PATH, set `MSYS2_ROOT` to your MSYS2 folder
-first. `tools\make_release.py` makes the release zip, and `python tests\test_app.py` runs the launcher's tests.
+Qwen3.6-35B-A3B is made of thousands of small parts called experts, and each word uses only a few of them. SpareCore spreads
+them over three places:
 
-## Settings
+| Where | What it holds |
+|---|---|
+| **Graphics card** | the layers every word needs, and some of the most used experts |
+| **RAM** | other experts that were used recently |
+| **SSD** | all of them, read when they are needed |
 
-The settings below are built in. To change one, set an environment variable with the same name before you start;
-yours wins. The engine prints the settings it uses on its first line, with `(changed)` after the ones you changed.
-They all live in `src/sparecore_defaults.h`. The `sparecore` command chooses `RAM_GB` and
-`CUDA_EXPERT_GB` itself, from what is free, unless you set them.
+### Will it be 2.6 times as fast on my PC?
 
-| Setting | Default | What it does |
-|---|---|---|
-| `COLI_CUDA` | 1 | use the NVIDIA card |
-| `CUDA_EXPERT_GB` | 2.5 | VRAM the engine may use for the model, in GB |
-| `COLI_CUDA_CHAIN_ROWS` | 2048 | prompt tokens processed per chunk |
-| `COLI_CUDA_CHAIN_MOE` | 1 | runs the experts inside the GPU's step |
-| `MINE_FRAME_TRIM` | 1 | fewer GPU launches per token |
-| `Q36_GREEDY_CARD` | 1 | picks the token on the GPU when temperature is 0 |
-| `MINE_GPU_AWAKE` | 0 | no keep-alive work on the GPU |
-| `MINE_OFFER` | 3 | cheaper swaps of experts into VRAM |
-| `RAM_GB` | 2.5 | the RAM budget the expert cache is sized from, in GB |
-| `MINE_EMBED_DISK` | 1 | reads the embedding table from disk, so the RAM holds more experts |
-| `MINE_EVICT` | want | the rule for which expert leaves the RAM cache |
-| `MINE_AUTOCAP` | 0 | 1 lets the RAM cache grow and shrink with free RAM |
-| `MINE_CAP_LAYERS` | 0 | every layer gets the same number of cache slots |
-| `MINE_HEAT_AUTO` | 0 | no warm start from earlier runs, because that changes the text |
-| `COLI_KV_PLAN` | 0 | conversation memory grows as needed |
-| `MINE_DIRECT` | 1 | direct SSD reads that skip the Windows file cache |
-| `MINE_PF` | 1 | reads experts for the next layer ahead of time |
-| `MINE_OVL` | 1 | computes the experts already in RAM while the others are being read |
-| `GQ_Q8K` | 1 | the faster CPU code for the experts |
-| `COLI_HIGH_QOS` | 1 | stops Windows from slowing the engine down in the background |
+We don't know yet. That number comes from one laptop and one model. The gain should be largest when the model is much
+bigger than your memory. [Tell us what you get](https://github.com/AvichalKhanna/sparecore/issues), good or bad.
 
-These values were tuned for a PC with 4 GB of VRAM and 8 GB of RAM. The sizes `sparecore` picks for other PCs are
-estimates from that one.
+### Will it wear out my SSD?
 
-With `MINE_AUTOCAP=0` the RAM cache never gives memory back. If long conversations make your PC run short of RAM, set
-`MINE_AUTOCAP=1`, or use a smaller `RAM_GB` or `--ctx`.
+SSDs wear from writing, and while the model answers, SpareCore only reads it. The large writes happen once per model: the
+download, and the rewritten copy.
 
-## Measured speed
+### Are the answers as good as with other engines?
 
-Milliseconds per generated token, lower is better:
+Rewriting the file does not change the weights. We have not yet compared the answers with llama.cpp's. The default Qwen3.6
+is a 2-bit version, which is less accurate than larger ones.
 
-| Engine | First run | Second run |
-|---|---|---|
-| SpareCore engine | 84.5 | 90.0 |
-| llama.cpp | 221.7 | 243.3 |
-| Colibri | 257.3 | 309.3 |
+### How do I remove it?
 
-How it was measured:
+Run `uninstall.ps1` in its folder, `%LOCALAPPDATA%\Programs\SpareCore Engine`. Your models are kept, and it shows you where.
 
-- One laptop: 4 GB GTX 1650, 6-core CPU, 8 GB of RAM with exactly 2700 MB free at the start of every run.
-- Qwen3.6-35B-A3B UD-Q2_K_XL, one 48-token prompt, 128 tokens at temperature 0. The time to read the prompt is not included.
-- SpareCore engine read the packed model. llama.cpp and Colibri read the original GGUF file.
-- llama.cpp kept all experts on the CPU (`-ngl 99 -ncmoe 40 -fa on -ctk q8_0 -ctv q8_0 -t 6 -c 1024`).
-- Versions: llama.cpp commit a4e4ef8 (9 December 2026) and Colibri commit 3f367b9 (6 December 2026). Newer versions may be faster.
-- In this comparison SpareCore engine was compiled for that PC's processor, with `RAM_GB` 2.5. The download is compiled
-  for any AVX2 processor. Timed on 29 December 2026 on the same PC, with 2000 MB of RAM free, it took 84.7 and
-  85.7 ms, and wrote the same text. The other engines were not run again that day.
-- Two runs per engine, one model and one PC. Other PCs and models will give other numbers.
-- SpareCore engine's most RAM in use was 1.36 to 1.37 GB.
+## Help
 
-The text was identical, character for character, to our own earlier build of this engine. It was not compared with
-the text llama.cpp writes.
+[Report a problem](https://github.com/AvichalKhanna/sparecore/issues) · [Settings](docs/settings.md) · [Benchmarks](docs/benchmarks.md) · [Build it yourself](docs/building.md)
+
+If SpareCore runs on your PC, a star helps other people find it, and your speed numbers help us even more.
+
+## Credits
+
+Created by Avichal Khanna. SpareCore engine is a modified version of [Colibri](https://github.com/JustVugg/colibri) by
+Vincenzo Fornaro, and would not exist without it. It is not made or endorsed by the Colibri authors. Thanks also to
+[llama.cpp](https://github.com/ggml-org/llama.cpp) for the GGUF format, to the Qwen team for its open models, and to Unsloth
+for the small versions of them.
+
+## License
+
+Apache 2.0. See [LICENSE](LICENSE), [NOTICE](NOTICE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). Each model keeps its
+own license.
