@@ -102,3 +102,7 @@ validation; no Swiftlet source code is copied.
 - `build/cudart64_12.dll`: the NVIDIA CUDA runtime, unchanged, redistributed under the NVIDIA CUDA Toolkit End User
   License Agreement. Copyright (c) NVIDIA Corporation.
 - `build/qwen36.exe` contains parts of the mingw-w64 and GCC runtime libraries (GCC Runtime Library Exception).
+
+## Geist font (website only)
+
+The website in docs/ uses the Geist font by The Geist Project Authors, under the SIL Open Font License 1.1. The license is in docs/fonts/OFL.txt.
