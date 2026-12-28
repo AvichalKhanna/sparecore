@@ -10,6 +10,16 @@
   function onScroll() { nav.classList.toggle("on", scrollY > 8); }
   addEventListener("scroll", onScroll, { passive: true }); onScroll();
 
+  /* light and dark: the system's, until the visitor picks one */
+  var root = document.documentElement, onTheme = [];
+  function theme(t) {
+    root.dataset.theme = t; one('meta[name="theme-color"]').content = t === "dark" ? "#0e0f11" : "#ffffff";
+    onTheme.forEach(function (f) { f(); });
+  }
+  theme(root.dataset.theme || "light");
+  one("#theme").addEventListener("click", function () { var t = root.dataset.theme === "dark" ? "light" : "dark"; try { localStorage.setItem("theme", t); } catch (e) {} theme(t); });
+  matchMedia("(prefers-color-scheme: dark)").addEventListener("change", function (e) { var kept = null; try { kept = localStorage.getItem("theme"); } catch (x) {} if (!kept) theme(e.matches ? "dark" : "light"); });
+
   /* stars: from GitHub, remembered for ten minutes. Nothing is shown until there is a number to show. */
   function showStars(n) {
     all(".js-stars").forEach(function (b) { b.textContent = n >= 1000 ? (n / 1000).toFixed(1).replace(".0", "") + "k" : n; b.hidden = false; });
@@ -45,6 +55,28 @@
   all(".js-close").forEach(function (b) { b.addEventListener("click", function () { box.close(); }); });
   box.addEventListener("click", function (e) { if (e.target === box) box.close(); });
 
+  /* soft snap: scrolling is free, but stopping just short of a section, or just past it, glides into line with it */
+  (function () {
+    var fits = matchMedia("(min-width: 861px) and (min-height: 560px)"), parts = all("main > section"), NAV = 76;
+    /* the comparison has the same space above it as below it, and stops in the middle of the screen */
+    var show = one("#benchmark");
+    function centre() {
+      var above = parseFloat(getComputedStyle(show).paddingTop), room = innerHeight - NAV - (show.offsetHeight - above);
+      show.style.scrollMarginTop = fits.matches ? Math.round(Math.max(16, room / 2) - above) + "px" : "";
+    }
+    centre(); addEventListener("resize", centre); if (document.fonts) document.fonts.ready.then(centre);
+    function settle() {
+      if (!fits.matches || box.open || scrollY < 2 || innerHeight + scrollY > document.documentElement.scrollHeight - 3) return;
+      var at = 0, off = 1e9;
+      parts.forEach(function (p, i) { var d = p.getBoundingClientRect().top - NAV - (parseFloat(getComputedStyle(p).scrollMarginTop) || 0); if (Math.abs(d) < Math.abs(off)) { off = d; at = i; } });
+      /* always less than one wheel step, so a step never springs back; gentler among the shorter sections */
+      if (Math.abs(off) > 1 && Math.abs(off) <= (at < 2 ? 90 : 45)) scrollTo({ top: scrollY + off, behavior: still ? "auto" : "smooth" });
+    }
+    var timer = 0;
+    if ("onscrollend" in window) addEventListener("scrollend", function () { clearTimeout(timer); timer = setTimeout(settle, 120); });
+    addEventListener("scroll", function () { clearTimeout(timer); if (!("onscrollend" in window)) timer = setTimeout(settle, 200); }, { passive: true });
+  })();
+
   /* sections rise gently as they come into view */
   if (!still && "IntersectionObserver" in window) {
     var seen = new IntersectionObserver(function (es) { es.forEach(function (e) { if (e.isIntersecting) { e.target.classList.add("in"); seen.unobserve(e.target); } }); }, { rootMargin: "0px 0px -8% 0px" });
@@ -53,27 +85,28 @@
 
   /* the same example answer, written at each engine's measured speed: 128 tokens, so SpareCore needs 11.1 s */
   (function () {
-    var panes = all(".pane"), N = 128, raf = 0, played = false, text = one(".off", panes[0]).textContent;
+    var panes = all(".pane"), N = 128, raf = 0, again = 0, text = one(".off", panes[0]).textContent;
     function draw(pane, t) {
       var total = N / pane.dataset.rate, n = Math.floor(text.length * Math.min(1, t / total));
       if (n < text.length) n = Math.max(0, text.lastIndexOf(" ", n));   /* whole words */
-      if (pane.shown !== n) { pane.shown = n; one(".on", pane).textContent = text.slice(0, n); one(".off", pane).textContent = text.slice(n); }
+      if (pane.shown !== n) { pane.shown = n; one(".on", pane).textContent = text.slice(0, n); }
       one("em", pane).textContent = Math.min(t, total).toFixed(1); pane.classList.toggle("done", t >= total);
       return t < total;
     }
     function play() {
-      cancelAnimationFrame(raf); played = true;
+      stop();
       var t0 = performance.now();
-      (function tick() { var t = (performance.now() - t0) / 1000, busy = false; panes.forEach(function (p) { if (draw(p, t)) busy = true; }); if (busy) raf = requestAnimationFrame(tick); })();
+      (function tick() { var t = (performance.now() - t0) / 1000, busy = false; panes.forEach(function (p) { if (draw(p, t)) busy = true; }); if (busy) raf = requestAnimationFrame(tick); else { raf = 0; again = setTimeout(play, 3000); } })();
     }
+    function stop() { cancelAnimationFrame(raf); clearTimeout(again); raf = again = 0; }
     /* without motion: the moment SpareCore finishes */
     if (still || !("IntersectionObserver" in window)) { panes.forEach(function (p) { draw(p, N / 11.5); }); return; }
-    new IntersectionObserver(function (es) { if (es[0].isIntersecting && !played) play(); }, { threshold: .4 }).observe(one(".answer"));
+    new IntersectionObserver(function (es) { var e = es[es.length - 1]; if (!e.isIntersecting) stop(); else if (e.intersectionRatio >= .4 && !raf && !again) play(); }, { threshold: [0, .4] }).observe(one(".answer"));
   })();
 
   /* the globe: every point is a piece of the model, coloured by where it is kept */
   (function () {
-    var cv = one("#globe"), hero = one("#hero"), ctx = cv.getContext("2d"), COL = ["#1d1d1f", "#22a06b", "#8fd2b2"], pts = [], arcs = [], W, H, R, cx, cy;
+    var cv = one("#globe"), hero = one("#hero"), ctx = cv.getContext("2d"), COL = [], pts = [], arcs = [], W, H, R, cx, cy;
     var spin = 0, speed = still ? 0 : .00011, tilt = -.32, visible = true, last = 0, mx = -1e4, my = -1e4, raf = 0;
     function size() {
       var d = Math.min(devicePixelRatio || 1, 2); W = cv.clientWidth; H = cv.clientHeight; cv.width = W * d; cv.height = H * d; ctx.setTransform(d, 0, 0, d, 0, 0);
@@ -95,7 +128,7 @@
       if (!still && arcs.length < 7 && Math.random() < .05) { var a = pts[Math.random() * pts.length | 0], b = pts[Math.random() * pts.length | 0]; if (a[3] === 2 && b[3] < 2 && a[0] * b[0] + a[1] * b[1] + a[2] * b[2] > -.2) arcs.push({ a: a, b: b, t: 0 }); }
       for (var j = arcs.length - 1; j >= 0; j--) {
         var c = arcs[j]; c.t += dt / 1700; if (c.t > 1.25) { arcs.splice(j, 1); continue; }
-        ctx.strokeStyle = "#22a06b"; ctx.lineWidth = 1.5; ctx.lineCap = "round";
+        ctx.strokeStyle = COL[1]; ctx.lineWidth = 1.5; ctx.lineCap = "round";
         for (var s = 0, prev = null; s <= 14; s++) {
           var u = Math.max(0, Math.min(1, c.t - .25 + s * .25 / 14)), x = c.a[0] * (1 - u) + c.b[0] * u, y = c.a[1] * (1 - u) + c.b[1] * u, z = c.a[2] * (1 - u) + c.b[2] * u, l = (1 + Math.sin(Math.PI * u) * .14) / (Math.hypot(x, y, z) || 1), e = turn(x * l, y * l, z * l);
           if (prev) { ctx.globalAlpha = Math.max(0, (e[2] + .5) / 1.5) * s / 14; ctx.beginPath(); ctx.moveTo(prev[0], prev[1]); ctx.lineTo(e[0], e[1]); ctx.stroke(); } prev = e;
@@ -108,6 +141,7 @@
     hero.addEventListener("pointerleave", function () { mx = my = -1e4; });
     addEventListener("resize", function () { size(); go(); }); document.addEventListener("visibilitychange", go);
     if ("IntersectionObserver" in window) new IntersectionObserver(function (es) { visible = es[0].isIntersecting; if (visible) go(); }).observe(cv);
-    size(); go();
+    function colors() { var c = getComputedStyle(root); COL = ["--gpu", "--ram", "--ssd"].map(function (v) { return c.getPropertyValue(v).trim(); }); go(); }
+    onTheme.push(colors); size(); colors();
   })();
 })();
