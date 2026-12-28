@@ -1,0 +1,604 @@
+"""sparecore: run big mixture-of-experts models on this PC.
+
+  sparecore                    choose a model and start it
+  sparecore chat [NAME]        talk to a model in this window; starts it if it is not running
+  sparecore list               the models it can download, and which fit this PC
+  sparecore run NAME           download (it asks first), prepare and start a model
+  sparecore run FILE.gguf      the same with a GGUF file you already have (any part of a split one)
+  sparecore status             memory, GPU and disk now, and the programs using the most RAM
+  sparecore remove NAME        delete a downloaded model
+  sparecore models [FOLDER]    show or change the folder models are kept in
+"""
+import argparse
+import json
+import os
+import re
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+from types import SimpleNamespace
+
+ROOT = Path(__file__).resolve().parent.parent
+for _folder in (ROOT / "server" / "tools", ROOT / "server", ROOT / "app"):
+    sys.path.insert(0, str(_folder))
+
+import chat         # noqa: E402
+import hf_download  # noqa: E402
+import planner      # noqa: E402
+import profiler     # noqa: E402
+
+GB = profiler.GB
+MARK = "sparecore.json"   # written into every model folder this program makes, last
+ENGINE_NAME = "qwen36.exe" if os.name == "nt" else "qwen36"
+
+
+class Stop(Exception):
+    """A message for the user; the program ends with it."""
+
+
+# ------------------------------------------------------------------ small things
+def say(text=""):
+    print(text, flush=True)
+
+
+def ask(question, yes=False):
+    if yes:
+        return True
+    if not sys.stdin or not sys.stdin.isatty():
+        raise Stop(f"{question} Run it again with --yes to agree.")
+    try:
+        return input(f"{question} [y/N] ").strip().lower() in ("y", "yes")
+    except EOFError:   # Windows calls its null device a terminal
+        raise Stop("\nNo answer, so nothing was done. Run it again with --yes to agree.") from None
+
+
+def gb(n):
+    return f"{n / GB:.1f} GB"
+
+
+def version():
+    try:
+        return (ROOT / "VERSION").read_text(encoding="utf-8").strip()
+    except OSError:
+        return "development"
+
+
+def home():
+    base = os.environ.get("SPARECORE_ENGINE_HOME")
+    if base:
+        return Path(base)
+    return Path(os.environ.get("LOCALAPPDATA") or Path.home() / ".local" / "share") / "SpareCore Engine"
+
+
+def read_json(path, default=None):
+    try:
+        return json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return default
+
+
+def write_json(path, value):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(value, indent=1), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def config():
+    return read_json(home() / "config.json", {}) or {}
+
+
+def set_config(**values):
+    write_json(home() / "config.json", {**config(), **values})
+
+
+def models_dir():
+    return Path(config().get("models") or home() / "models")
+
+
+def engine_defaults():
+    """The engine's own table of settings: from its source, or the copy the release has instead."""
+    source = ROOT / "src" / "sparecore_defaults.h"
+    if source.is_file():
+        return dict(re.findall(r'^\s*\{"(\w+)", "([^"]*)"\}', source.read_text(encoding="utf-8"), re.M))
+    return read_json(ROOT / "app" / "defaults.json", {})
+
+
+# ------------------------------------------------------------------ models
+def catalog():
+    return json.loads((ROOT / "app" / "catalog.json").read_text(encoding="utf-8"))["models"]
+
+
+def installed():
+    """{id: the folder's sparecore.json, with 'folder'}"""
+    found = {}
+    for mark in sorted(models_dir().glob(f"*/{MARK}")):
+        info = read_json(mark)
+        if info and (mark.parent / "gguf.json").is_file():
+            found[mark.parent.name] = {**info, "folder": mark.parent}
+    return found
+
+
+def disk_needed(size, facts):
+    """Bytes a download needs at its peak: a mixture-of-experts file is rewritten next to itself."""
+    return int(size * (2.02 if facts["experts"] else 1.02))
+
+
+def choose_models_dir(need, yes):
+    """The models folder, asked for once when the default drive is too full."""
+    here = models_dir()
+    if profiler.disk_free(here) >= need:
+        return here
+    others = [(root, free) for root, free in profiler.drives() if free >= need]
+    if not others:
+        raise Stop(f"This needs {gb(need)} of free disk space while it prepares the model, and no drive has it "
+                   f"({', '.join(f'{r} {gb(f)}' for r, f in profiler.drives())}).")
+    new = Path(others[0][0]) / "SpareCore Models"
+    say(f"{here} is on a drive with {gb(profiler.disk_free(here))} free; this needs {gb(need)}.")
+    if not ask(f"Keep models in {new} instead ({gb(others[0][1])} free)?", yes):
+        raise Stop("Choose a folder with: sparecore models FOLDER")
+    set_config(models=str(new))
+    return new
+
+
+def progress_line():
+    start, last = time.monotonic(), [0.0]
+
+    def show(done, size, fresh):
+        now = time.monotonic()
+        if now - last[0] < 0.5 and done < size:
+            return
+        last[0] = now
+        rate = fresh / max(now - start, 0.1)
+        left = f", {(size - done) / rate / 60:.0f} min left" if rate > 1000 and done < size else ""
+        print(f"\r  {gb(done)} of {gb(size)} ({100 * done / size:.0f}%), {rate / 1e6:.1f} MB/s{left}      ",
+              end="" if done < size else "\n", flush=True)
+    return show
+
+
+def prepare(source, folder, facts, extra, link=False):
+    """Make the model folder the engine reads; experts are rewritten one per disk read (--mode copy)."""
+    mode = "copy" if facts["experts"] and not link else "link"
+    say("Preparing the model for fast reading from the SSD..." if mode == "copy" else "Preparing the model...")
+    done = subprocess.run([sys.executable, str(ROOT / "server" / "tools" / "gguf_import.py"), str(source), str(folder),
+                           "--mode", mode])
+    if done.returncode:
+        for stale in folder.glob("*.tmp"):   # its half-written copy
+            stale.unlink()
+        raise Stop("The model could not be prepared; the reason is above.")
+    write_json(folder / MARK, {"facts": facts, "mode": mode, "version": version(), **extra})
+
+
+def install_model(entry, yes, link=False):
+    need = disk_needed(entry["size"], entry["facts"])
+    say(f"{entry['name']}: {entry['about']}. Licence {entry['license']}, from huggingface.co/{entry['repo']}")
+    if entry["status"] != "verified":
+        say("This model is EXPERIMENTAL: the engine supports it, but we have not checked its output and speed.")
+    root = choose_models_dir(need, yes)
+    folder = root / entry["id"]
+    source = folder / "download" / entry["file"]
+    started = source.exists() or source.with_name(source.name + ".part").exists()
+    if not started and not ask(f"Download {gb(entry['size'])} into {folder}? It needs {gb(need)} free while it is "
+                               f"prepared.", yes):
+        raise Stop("Nothing was downloaded.")
+    hf_download.download(hf_download.file_url(entry["repo"], entry["revision"], entry["file"]), str(source),
+                         entry["size"], entry["sha256"], progress=progress_line(), notify=lambda t: say(f"  {t}"))
+    prepare(source, folder, entry["facts"], {"id": entry["id"], "name": entry["name"], "status": entry["status"]}, link)
+    if read_json(folder / "gguf.json", {}).get("mode") == "copy":
+        shutil.rmtree(folder / "download")   # our own download; the prepared copy holds the same weights
+    return folder
+
+
+SPLIT = re.compile(r"(.*)-(\d{5})-of-(\d{5})\.gguf")
+
+
+def parts_of(path):
+    """Every file of a model, in order: [path], or all of NAME-00001-of-000NN.gguf when path is any one of them."""
+    split = SPLIT.fullmatch(path.name)
+    if not split:
+        return [path]
+    count = int(split[3])
+    parts = [path.with_name(f"{split[1]}-{i:05d}-of-{split[3]}.gguf") for i in range(1, count + 1)]
+    missing = [p.name for p in parts if not p.is_file()]
+    if missing or path not in parts:
+        shown = ", ".join(missing[:5]) + (f" and {len(missing) - 5} more" if len(missing) > 5 else "")
+        raise Stop(f"This model comes in {count} parts, which must all be in {path.parent}. Missing: "
+                   f"{shown or 'the part numbers do not add up'}.")
+    return parts
+
+
+def total_size(path):
+    return sum(p.stat().st_size for p in parts_of(path))
+
+
+def read_facts(path):
+    from gguf_reader import GGUFError, GGUFReader
+    meta, tensors, parts = None, [], parts_of(path)
+    for part in parts:   # the first one has the metadata, the tensors are spread over all
+        try:
+            with GGUFReader(str(part)) as reader:
+                meta = meta or reader.metadata
+                tensors += reader.tensors
+        except (GGUFError, OSError) as error:
+            raise Stop(f"{part} cannot be read as a GGUF model: {error}") from None
+    count = int(meta.get("split.count") or 1)
+    if count > 1 and count != len(parts):
+        raise Stop(f"{path.name} is one of {count} parts of a model. Give the parts back the names they were "
+                   f"downloaded with (NAME-00001-of-{count:05d}.gguf and so on), all in one folder.")
+    return planner.facts_of(SimpleNamespace(metadata=meta, tensors=tensors))
+
+
+def add_file(path, yes, link=False):
+    """A GGUF of the user's own: a prepared copy of it, never a change to the file."""
+    parts = parts_of(path)
+    path, size = parts[0], total_size(path)
+    split = SPLIT.fullmatch(path.name)
+    stem = split[1] if split else path.stem
+    name = re.sub(r"[^a-z0-9._-]+", "-", stem.lower()).strip("-.") or "model"
+    have = installed().get(name)
+    if have and have.get("source") == str(path) and have.get("source_size") == size:
+        return have["folder"]
+    facts = read_facts(path)
+    if facts["arch"] not in planner.ENGINE_ARCHES:
+        raise Stop(f"This engine does not run the '{facts['arch']}' model family. It runs: "
+                   f"{', '.join(planner.ENGINE_ARCHES)}.")
+    copy = facts["experts"] > 0 and not link
+    say(f"{stem}: " + (f"{len(parts)} parts, " if split else "")
+        + f"{facts['arch']}, {facts['layers']} layers, {facts['experts'] or 'no'} experts. "
+        "Files of your own are EXPERIMENTAL here.")
+    if copy:
+        need = int(size * 1.02)
+        root = choose_models_dir(need, yes)
+        if not ask(f"Make a copy of {gb(size)} in {root / name}, arranged for fast reading? "
+                   f"Your {'files stay as they are' if split else 'file stays as it is'}.", yes):
+            raise Stop("Nothing was changed. --link runs the file in place, slower.")
+    else:
+        root = models_dir()
+    folder = root / name
+    if folder.is_dir() and any(folder.iterdir()) and not any((folder / f).exists() for f in (MARK, "config.json")):
+        raise Stop(f"{folder} exists and is not a model folder of ours; rename the file or that folder.")
+    prepare(path, folder, facts, {"id": name, "name": facts["name"] or stem, "status": "experimental",
+                                   "source": str(path), "source_size": size}, link)
+    return folder
+
+
+def model_file(folder):
+    link = read_json(folder / "gguf.json")
+    if not link or not link.get("gguf"):
+        raise Stop(f"{folder} is not a prepared model folder.")
+    path = Path(link["gguf"])
+    path = path if path.is_absolute() else folder / path
+    if not path.is_file():
+        raise Stop(f"The model's file is gone: {path}")
+    if link.get("size") and total_size(path) != link["size"]:
+        raise Stop(f"{path} is not the size it had when it was prepared; remove the model and add it again.")
+    return path
+
+
+def resolve(name, args):
+    """The prepared folder of what the user named: a file, a prepared folder, an installed or a catalogue model."""
+    path = Path(name).expanduser()
+    if path.suffix.lower() == ".gguf":
+        if not path.is_file():
+            raise Stop(f"There is no file {path}")
+        return add_file(path.resolve(), args.yes, args.link)
+    have = installed()
+    if name.lower() in have:
+        return have[name.lower()]["folder"]
+    entry = next((m for m in catalog() if m["id"] == name.lower()), None)
+    if entry:
+        plan = check_fit(entry["facts"], args)   # before a download that would be for nothing
+        if args.dry_run:
+            raise Stop(f"{entry['name']} is not downloaded yet. It would start with:\n{json.dumps(plan['env'], indent=1)}")
+        return install_model(entry, args.yes, args.link)
+    if (path / "gguf.json").is_file():
+        return path.resolve()
+    raise Stop(f"No model called '{name}'. See: sparecore list")
+
+
+# ------------------------------------------------------------------ running
+def check_fit(facts, args):
+    plan = planner.make_plan(facts, profiler.snapshot(), use_gpu=not args.cpu)
+    if not plan["ok"] and not args.force:
+        lines = ["This model will not run here right now:"] + [f"  - {p}" for p in plan["problems"]]
+        if any("free RAM" in p for p in plan["problems"]):
+            lines.append("sparecore status shows which programs use the most memory. --force tries anyway.")
+        raise Stop("\n".join(lines))
+    return plan
+
+
+def port_free(port):
+    with socket.socket() as s:
+        if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        try:
+            s.bind(("127.0.0.1", port))
+            return True
+        except OSError:
+            return False
+
+
+def announce(port, name):
+    """Says when the endpoint answers; the engine's own log goes on around it."""
+    while not (model := chat.running_model(port)):
+        time.sleep(1)
+    here = "" if port == 8080 else f" --port {port}"
+    say(f"\n  {name} is ready.\n  Address for your tools: http://127.0.0.1:{port}/v1   model: {model}   "
+        f"API key: anything\n  To talk to it here: sparecore chat{here}   in a second window\n  Ctrl+C stops it.\n")
+
+
+def plan_start(args):
+    """Everything that is decided before a model starts, or the reason it cannot:
+    (its folder, its name, the engine's program, the plan)"""
+    folder = resolve(args.model, args)
+    info = read_json(folder / MARK, {}) or {}
+    source = model_file(folder)
+    facts = info.get("facts") or read_facts(source)
+    engine = Path(os.environ.get("SPARECORE_ENGINE_EXE") or ROOT / "build" / ENGINE_NAME)
+    if not engine.is_file():
+        raise Stop(f"{engine} is missing: " + ("run build.bat first." if (ROOT / "src").is_dir() else "install again."))
+    others = [p for p in profiler.processes() if p["name"].lower() == ENGINE_NAME]
+    if others and not args.force:
+        raise Stop("A SpareCore model is already running on this PC, and two would fight over the memory. "
+                   "Stop it first (Ctrl+C in its window). --force starts anyway.")
+    if not port_free(args.port):
+        raise Stop(f"Port {args.port} is in use. Choose another one, for example --port {args.port + 1}")
+    plan = check_fit(facts, args)
+    name = info.get("name") or folder.name
+    say(f"Starting {name} ({info.get('status', 'experimental')}).")
+    if plan["slots"]:
+        say(f"  RAM: about {plan['cache_gb']} GB of experts ({plan['slots']} a layer). "
+            + (f"GPU: up to {plan['vram_gb']} GB." if plan["gpu"] else "GPU: not used."))
+    for w in plan["warnings"] + ([] if plan["ok"] else plan["problems"]):
+        say(f"  Note: {w}.")
+    if folder.parent == models_dir() and not args.dry_run:
+        set_config(last=folder.name)
+    return folder, name, engine, plan
+
+
+def run(args):
+    folder, name, engine, plan = plan_start(args)
+    if args.dry_run:
+        say(json.dumps(plan["env"], indent=1))
+        return
+    settings = {**engine_defaults(), **plan["env"]}
+    if args.ctx:
+        settings["Q36_MAXT"] = str(args.ctx)
+    for key, value in settings.items():
+        os.environ.setdefault(key, value)   # what the user set wins
+    threading.Thread(target=announce, args=(args.port, name), daemon=True).start()
+    # --cap 0: the engine sizes its expert cache itself, from RAM_GB
+    sys.argv = ["openai_server.py", "--model", str(folder), "--engine", str(engine), "--host", "127.0.0.1",
+                "--port", str(args.port), "--cap", "0", *args.rest]
+    import openai_server
+    openai_server.main()
+
+
+def log_tail(path, lines=12):
+    try:
+        return "\n".join(path.read_text(encoding="utf-8", errors="replace").splitlines()[-lines:])
+    except OSError:
+        return ""
+
+
+def tie_to_this_program(server):
+    """Windows: the server, and the engine it starts, end with this program even when it is killed. Returns a handle
+    that has to stay open; None where it does not work, which only loses this safety net."""
+    if os.name != "nt":
+        return None
+    import ctypes
+    from ctypes import wintypes
+    kernel32 = ctypes.WinDLL("kernel32")
+    kernel32.CreateJobObjectW.restype = wintypes.HANDLE
+    kernel32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+    kernel32.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+    kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+    job = kernel32.CreateJobObjectW(None, None)
+    limits = (ctypes.c_uint64 * 18)()   # JOBOBJECT_EXTENDED_LIMIT_INFORMATION, 144 bytes on 64-bit Windows
+    limits[2] = 0x2000                  # LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+    if not job or not kernel32.SetInformationJobObject(job, 9, limits, ctypes.sizeof(limits)):
+        return None
+    return job if kernel32.AssignProcessToJobObject(job, int(server._handle)) else None
+
+
+def stop_server(server):
+    if server.poll() is None:
+        server.send_signal(signal.CTRL_BREAK_EVENT if os.name == "nt" else signal.SIGINT)
+        try:
+            server.wait(20)
+        except subprocess.TimeoutExpired:
+            server.kill()
+
+
+def chat_command(args):
+    """Talks to the model already running on the port, or starts one, and stops it again at the end."""
+    model = chat.running_model(args.port)
+    if model:
+        if args.model:
+            say(f"{model} is already running, so this chat uses it.")
+        return chat.talk_to(args.port, model)
+    if not args.model and not pick(args):
+        return None
+    folder, name, _, _ = plan_start(args)
+    if args.dry_run:
+        return None
+    log = home() / "engine.log"
+    log.parent.mkdir(parents=True, exist_ok=True)
+    command = [sys.executable, str(ROOT / "app" / "cli.py"), "run", str(folder), "--port", str(args.port),
+               *(["--ctx", str(args.ctx)] if args.ctx else []), *(["--cpu"] if args.cpu else []),
+               *(["--force"] if args.force else []), *args.rest]
+    # a process group of its own: Ctrl+C in the chat stops a reply, not the engine
+    group = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt" else {"start_new_session": True}
+    with open(log, "wb") as out:
+        server = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT, **group)
+    job = tie_to_this_program(server)   # noqa: F841 (held open while the chat runs)
+    try:
+        while not (model := chat.running_model(args.port)):
+            if server.poll() is not None:
+                raise Stop(f"{name} did not start. The end of {log}:\n{log_tail(log)}")
+            time.sleep(0.5)
+        chat.talk_to(args.port, model)
+    finally:
+        say("Stopping the model...")
+        stop_server(server)
+    return None
+
+
+# ------------------------------------------------------------------ the other commands
+def show_list(args):
+    snap, have = profiler.snapshot(), installed()
+    here = max([profiler.disk_free(models_dir())] + [free for _, free in profiler.drives()])
+    say(f"{'NAME':18} {'DOWNLOAD':>9}  {'CHECKED BY US':14} THIS PC, RIGHT NOW")
+    for m in catalog():
+        plan = planner.make_plan(m["facts"], snap)
+        verdict = "ready to run" if plan["ok"] else "; ".join(plan["problems"])
+        if m["id"] in have:
+            verdict = "downloaded, " + verdict
+        elif disk_needed(m["size"], m["facts"]) > here:
+            verdict = f"needs {gb(disk_needed(m['size'], m['facts']))} of free disk"
+        say(f"{m['id']:18} {gb(m['size']):>9}  {'yes' if m['status'] == 'verified' else 'experimental':14} {verdict}")
+        say(f"{'':18} {m['name']}: {m['about']}")
+    for name, info in have.items():
+        if name not in {m["id"] for m in catalog()}:
+            say(f"{name:18} {'yours':>9}  {'experimental':14} {info.get('source', '')}")
+    say("\nStart one with: sparecore run NAME     Your own file: sparecore run FILE.gguf")
+
+
+def show_status(args):
+    while True:
+        snap = profiler.snapshot(programs=True)
+        if args.json:
+            say(json.dumps(snap))
+        else:
+            if args.watch:
+                say("\x1b[2J\x1b[H" if sys.stdout.isatty() else "")
+            ram = snap["ram"]
+            say(f"Processor  {snap['cpu']['name']}" + ("" if snap["cpu"]["avx2"] else "  (no AVX2: not supported)"))
+            say(f"RAM        {gb(ram['free'])} free of {gb(ram['total'])}")
+            for g in snap["gpus"]:
+                say(f"GPU        {g['name']}: {gb(g['free'])} free of {gb(g['total'])}, driver {g['driver']}")
+            if not snap["gpus"]:
+                say("GPU        no NVIDIA card or driver found")
+            say(f"Models     {models_dir()}  ({gb(profiler.disk_free(models_dir()))} free on that drive)")
+            if snap["power"]["on_battery"]:
+                say("Power      on battery: the engine is slower")
+            say("\nPrograms using the most RAM:")
+            for p in snap["programs"][:args.top]:
+                say(f"  {gb(p['ram']):>8}  {p['name']}" + (f"  ({p['count']} processes)" if p["count"] > 1 else ""))
+        if not args.watch:
+            return
+        time.sleep(args.interval)
+
+
+def remove(args):
+    info = installed().get(args.model.lower())
+    folder = info["folder"] if info else models_dir() / args.model.lower()
+    if not info and not (folder / "download").is_dir():
+        raise Stop(f"'{args.model}' is not downloaded.")
+    if folder.resolve().parent != models_dir().resolve():
+        raise Stop(f"'{args.model}' is not a model name.")
+    size = sum(f.stat().st_size for f in folder.rglob("*") if f.is_file())
+    if not ask(f"Delete {folder} ({gb(size)})?", args.yes):
+        raise Stop("Nothing was deleted.")
+    shutil.rmtree(folder)
+    say(f"Deleted. {gb(profiler.disk_free(models_dir()))} free now.")
+
+
+def models_folder(args):
+    if args.folder:
+        new = Path(args.folder).expanduser().resolve()
+        new.mkdir(parents=True, exist_ok=True)
+        old = models_dir()
+        set_config(models=str(new))
+        if old.is_dir() and old != new and any(old.iterdir()):
+            say(f"Models already in {old} stay there; move their folders to {new} to keep using them.")
+    say(f"Models are kept in {models_dir()}")
+
+
+def pick(args):
+    """Sets args.model to the last model used, or to the user's choice; False when there is none."""
+    have, last = installed(), config().get("last")
+    if last in have:
+        args.model = last
+        return True
+    show_list(args)
+    if not sys.stdin or not sys.stdin.isatty():
+        return False
+    first = next(iter(have), catalog()[0]["id"])
+    try:
+        args.model = input(f"\nWhich model? [{first}] ").strip() or first
+    except EOFError:
+        return False
+    return True
+
+
+def choose(args):
+    """sparecore on its own."""
+    if pick(args):
+        run(args)
+
+
+def parser():
+    ap = argparse.ArgumentParser(prog="sparecore", description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--version", action="version", version=f"SpareCore engine {version()}")
+    ap.set_defaults(call=choose, yes=False, link=False, cpu=False, force=False, dry_run=False, port=8080, ctx=None,
+                    rest=[])
+    sub = ap.add_subparsers(metavar="COMMAND")
+    for command, call, about in (("run", run, "start a model"),
+                                 ("chat", chat_command, "talk to a model in this window")):
+        p = sub.add_parser(command, help=about)
+        p.add_argument("model", nargs="?" if call is chat_command else None,
+                       help="a name from sparecore list, or a .gguf file")
+        p.add_argument("--port", type=int, default=8080)
+        p.add_argument("--ctx", type=int, help="context length in tokens; coding agents need 16384 or more")
+        p.add_argument("--yes", action="store_true", help="agree to the download or copy without being asked")
+        p.add_argument("--cpu", action="store_true", help="do not use the GPU")
+        p.add_argument("--link", action="store_true", help="read the GGUF in place: no second copy on disk, slower")
+        p.add_argument("--force", action="store_true", help="start even when it does not seem to fit")
+        p.add_argument("--dry-run", action="store_true", help="show the settings it would use, then stop")
+        p.set_defaults(call=call)
+    sub.add_parser("list", help="models and whether they fit this PC").set_defaults(call=show_list)
+    p = sub.add_parser("status", help="memory, GPU, disk and the biggest programs")
+    p.add_argument("--watch", action="store_true", help="refresh until Ctrl+C")
+    p.add_argument("--interval", type=float, default=2.0)
+    p.add_argument("--top", type=int, default=8)
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(call=show_status)
+    p = sub.add_parser("remove", help="delete a downloaded model")
+    p.add_argument("model")
+    p.add_argument("--yes", action="store_true")
+    p.set_defaults(call=remove)
+    p = sub.add_parser("models", help="show or change the models folder")
+    p.add_argument("folder", nargs="?")
+    p.set_defaults(call=models_folder)
+    return ap
+
+
+def main(argv=None):
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="replace")   # a console that cannot print a character
+    args, rest = parser().parse_known_args(argv)
+    if rest and args.call not in (run, chat_command):
+        parser().error(f"unknown option {rest[0]}")
+    args.rest = rest   # openai_server.py's own options (--api-key, --model-id, ...)
+    try:
+        args.call(args)
+    except (Stop, hf_download.DownloadError) as stop:
+        say(str(stop))
+        return 1
+    except KeyboardInterrupt:
+        say("\nStopped.")
+        return 130
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

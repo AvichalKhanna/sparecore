@@ -1,0 +1,46 @@
+colibri
+Copyright 2026 Vincenzo Fornaro
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+
+Third-party components bundled with this software and their licenses
+are listed in THIRD_PARTY_NOTICES.md.
+
+--------------------------------------------------------------------------------
+SpareCore engine
+
+Created by Avichal Khanna. Changes and additions Copyright 2026 Avichal Khanna,
+under the same license.
+
+This folder is a modified, reduced copy of colibri (https://github.com/JustVugg/colibri),
+which is licensed under the Apache License, Version 2.0 (see LICENSE). The notice above is
+colibri's own. SpareCore engine is not made or endorsed by the colibri authors.
+
+Files changed from the colibri originals:
+  src/backend_cuda.cu, src/backend_cuda.h, src/backend_loader.c, src/coli_env.h,
+  src/cuda_chain.cu, src/cuda_chain.h, src/ggml_quants.h, src/omp_tune.h, src/qwen36.c,
+  src/qwen36_cuda_chain.h, src/qwen36_tier.c, src/qwen36_tier.h, server/openai_server.py,
+  server/family_registry.py, server/tools/gguf_import.py
+
+Some of these changes were taken from newer colibri versions (for example the Q8_K kernels
+in src/ggml_quants.h and the Windows power setting in src/omp_tune.h).
+
+Files added by SpareCore engine:
+  src/gpu_awake.h, src/mine_*.h, src/mine_kvq.cuh,
+  src/sparecore_defaults.h, app/, tests/, tools/, build.bat, start.py, sparecore.cmd,
+  install.ps1, uninstall.ps1, docs/, README.md
+  (app/hf_download.py is cut down from colibri's setup_download.py)
+
+All other source files are colibri's, unchanged. src/omp_spin.c comes from a newer colibri
+version than the rest. Files of colibri's that this engine does not
+need were left out, so THIRD_PARTY_NOTICES.md also names some files that are not here.

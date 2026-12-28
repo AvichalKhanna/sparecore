@@ -1,0 +1,91 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SpareCore engine: a 35B model on a 4 GB laptop</title>
+<meta name="description" content="Run Qwen3.6-35B on a laptop with a 4 GB graphics card. Free, open source, one line to install on Windows.">
+<meta property="og:title" content="SpareCore engine: a 35B model on a 4 GB laptop">
+<meta property="og:description" content="11.5 tokens a second where llama.cpp gives 4.3, on the same laptop with the same model. Free and open source.">
+<meta property="og:type" content="website">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><rect width='16' height='16' rx='3' fill='%23b4470f'/><rect x='4' y='4' width='3' height='8' fill='white'/><rect x='9' y='8' width='3' height='4' fill='white'/></svg>">
+<style>
+:root{--bg:#faf8f4;--fg:#1d1a16;--soft:#625b51;--line:#ddd6ca;--card:#fff;--accent:#b4470f;--code:#231f1a;--codefg:#f6efe4}
+@media (prefers-color-scheme:dark){:root{--bg:#171411;--fg:#f1ebe1;--soft:#b0a698;--line:#3a342c;--card:#201c18;--accent:#f0905a;--code:#0e0c0a;--codefg:#f6efe4}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:17px/1.6 "Segoe UI",system-ui,-apple-system,sans-serif}
+main,header,footer{max-width:860px;margin:0 auto;padding:0 20px}
+header{display:flex;justify-content:space-between;align-items:center;padding-top:22px}
+header b{font-size:18px}
+a{color:var(--accent);text-underline-offset:3px}
+h1{font-size:clamp(34px,6.4vw,56px);line-height:1.08;letter-spacing:-.02em;margin:64px 0 18px;text-wrap:balance}
+h2{font-size:26px;line-height:1.25;margin:64px 0 12px}
+p{margin:0 0 14px;max-width:66ch}
+.lead{font-size:20px;color:var(--soft)}
+.install{display:flex;margin:28px 0 10px;background:var(--code);color:var(--codefg);border-radius:10px;overflow:hidden}
+.install code{flex:1;min-width:0;overflow-wrap:anywhere;padding:17px 18px;font-size:15px}
+.install button{border:0;background:var(--accent);color:var(--bg);font:600 15px "Segoe UI",system-ui,sans-serif;padding:0 20px;cursor:pointer;min-width:92px}
+button:focus-visible,a:focus-visible,code:focus-visible{outline:3px solid var(--accent);outline-offset:3px}
+code,pre{font-family:"Cascadia Code",Consolas,ui-monospace,monospace}
+pre{background:var(--code);color:var(--codefg);border-radius:10px;padding:16px 18px;overflow-x:auto;font-size:15px;line-height:1.7}
+.small{font-size:15px;color:var(--soft)}
+.wrap{overflow-x:auto}
+table{border-collapse:collapse;width:100%;margin:18px 0;font-variant-numeric:tabular-nums}
+th,td{text-align:left;padding:12px 14px 12px 0;border-bottom:1px solid var(--line)}
+th{font-size:14px;color:var(--soft);font-weight:600}
+tr.us td{font-weight:700}
+tr.us td:nth-child(2){color:var(--accent);font-size:22px}
+ul{padding-left:20px;margin:0 0 14px}li{margin:6px 0;max-width:66ch}
+footer{margin-top:72px;padding-top:22px;padding-bottom:44px;border-top:1px solid var(--line);font-size:15px;color:var(--soft)}
+</style>
+</head>
+<body>
+<header><b>SpareCore engine</b><a href="https://github.com/AvichalKhanna/sparecore">GitHub</a></header>
+<main>
+<h1>A 35B model on a laptop with a 4&nbsp;GB graphics card</h1>
+<p class="lead">SpareCore engine runs Qwen3.6-35B on your own PC. It keeps the busiest parts of the model on the graphics card and in RAM, and reads the rest from the SSD as it writes. Free and open source.</p>
+<div class="install"><code id="cmd" tabindex="0">irm https://raw.githubusercontent.com/AvichalKhanna/sparecore/main/install.ps1 | iex</code><button type="button" id="copy" aria-live="polite">Copy</button></div>
+<p class="small">Paste it into PowerShell on Windows 10 or 11. No admin rights needed. Or <a href="https://github.com/AvichalKhanna/sparecore/releases/latest/download/sparecore-engine-windows-x64.zip">download the zip</a> (51&nbsp;MB) and <a href="https://github.com/AvichalKhanna/sparecore/blob/main/install.ps1">read the script</a> first.</p>
+
+<h2>Then start talking</h2>
+<pre>sparecore chat qwen3.6</pre>
+<p>Open a new terminal for this. It asks before it downloads the model, and picks the memory settings for your PC. To connect a tool such as opencode instead, <code>sparecore run qwen3.6</code> gives you an OpenAI-compatible address on your own PC.</p>
+
+<h2>2.6 times as fast as llama.cpp at writing</h2>
+<p>The same laptop, model and prompt, with 2.7&nbsp;GB of RAM free.</p>
+<div class="wrap"><table>
+<thead><tr><th>Engine</th><th>Tokens a second</th><th>Time per token, two runs</th></tr></thead>
+<tbody>
+<tr class="us"><td>SpareCore engine</td><td>11.5</td><td>84.5 and 90.0 ms</td></tr>
+<tr><td>llama.cpp</td><td>4.3</td><td>221.7 and 243.3 ms</td></tr>
+<tr><td>Colibri</td><td>3.5</td><td>257.3 and 309.3 ms</td></tr>
+</tbody></table></div>
+<p class="small">GTX 1650 4&nbsp;GB, 8&nbsp;GB of RAM, Qwen3.6-35B-A3B at 2-bit (UD-Q2_K_XL), 128 tokens, 27 December 2026. The time to read the prompt is not included. SpareCore read a rearranged copy of the model with the same weights. One PC and one model: yours will give other numbers. <a href="https://github.com/AvichalKhanna/sparecore#measured-speed">Settings and versions</a></p>
+
+<h2>What you need</h2>
+<ul>
+<li>64-bit Windows 10 or 11, and a processor with AVX2</li>
+<li>An NVIDIA card, GTX 16 series or newer</li>
+<li>About 2.1&nbsp;GB of RAM free when you start it, so close your browser on an 8&nbsp;GB PC</li>
+<li>An SSD with 25.4&nbsp;GB free while Qwen3.6 is prepared, about half of that afterwards</li>
+</ul>
+<p>So far it has been tested on one laptop. If it works on yours, or doesn't, <a href="https://github.com/AvichalKhanna/sparecore/issues">tell us</a>.</p>
+
+<h2>What we're working on</h2>
+<ul>
+<li><b>Reading long prompts faster.</b> It reads about 75 tokens a second today, so a coding agent that opens with 7,400 tokens of instructions waits about 100 seconds for its first reply. Later replies in the same session start within seconds.</li>
+<li><b>A better KV cache</b>, kept between sessions so a new one does not start over</li>
+<li><b>Linux</b></li>
+<li><b>Apple Silicon</b>, with Metal</li>
+<li><b>Intel and AMD graphics cards</b></li>
+</ul>
+</main>
+<footer>Created by Avichal Khanna, based on <a href="https://github.com/JustVugg/colibri">Colibri</a>. Apache 2.0 licence.</footer>
+<script>
+document.getElementById('copy').onclick=async e=>{const b=e.currentTarget,c=document.getElementById('cmd');
+try{await navigator.clipboard.writeText(c.textContent);b.textContent='Copied'}
+catch{getSelection().selectAllChildren(c);b.textContent='Ctrl+C'}
+setTimeout(()=>b.textContent='Copy',2000)}
+</script>
+</body>
+</html>

@@ -1,0 +1,409 @@
+"""The launcher's tests: no GPU, no network, no model. python -m unittest discover tests"""
+import contextlib
+import hashlib
+import http.server
+import io
+import json
+import os
+import re
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+for folder in ("app", "server", "server/tools"):
+    sys.path.insert(0, str(ROOT / folder))
+import chat           # noqa: E402
+import cli            # noqa: E402
+import hf_download    # noqa: E402
+import planner        # noqa: E402
+import profiler       # noqa: E402
+
+GB, GIB = planner.GB, planner.GIB
+FACTS = {m["id"]: m["facts"] for m in cli.catalog()}
+
+
+def pc(free, total=7.9, vram_free=4.0, compute=7.5, avx2=True, battery=False):
+    cards = [] if vram_free is None else [{"name": "card", "total": 4 * GIB, "free": int(vram_free * GIB),
+                                           "compute": compute, "driver": "1"}]
+    return {"cpu": {"name": "cpu", "cores": 12, "avx2": avx2}, "gpus": cards,
+            "ram": {"total": int(total * GB), "free": int(free * GB), "commit_free": 0},
+            "power": {"on_battery": battery, "percent": None}}
+
+
+class Planner(unittest.TestCase):
+    def test_measured_laptop(self):
+        """2700 MB free on the 4 GB card: between the two settings measured there (RAM_GB 2.5 and 3.2)."""
+        plan = planner.make_plan(FACTS["qwen3.6"], pc(2700 * (1 << 20) / GB))
+        self.assertTrue(plan["ok"])
+        self.assertEqual(plan["env"]["CUDA_EXPERT_GB"], "2.5")
+        self.assertTrue(2.5 <= float(plan["env"]["RAM_GB"]) <= 3.2, plan)
+        self.assertGreaterEqual(plan["slots"], 19)
+
+    def test_more_free_ram_never_shrinks_the_cache(self):
+        for name, facts in FACTS.items():
+            sizes = [planner.make_plan(facts, pc(free / 4, total=64))["cache_gb"] for free in range(1, 200)]
+            self.assertEqual(sizes, sorted(sizes), name)
+
+    def test_never_plans_more_than_is_free(self):
+        for name, facts in FACTS.items():
+            for free in range(4, 240):
+                for vram in (None, 0.5, 2.0, 4.0, 24.0):
+                    plan = planner.make_plan(facts, pc(free / 4, total=64, vram_free=vram))
+                    if plan["ok"]:
+                        self.assertLessEqual(plan["cache_gb"] + planner.ENGINE_GB, free / 4 - planner.TIGHT_GB + 0.01,
+                                             (name, free / 4, vram))
+
+    def test_cache_holds_one_tokens_experts(self):
+        for name in ("qwen3.6", "qwen3-coder", "qwen3-coder-next"):
+            for free in range(4, 80):
+                plan = planner.make_plan(FACTS[name], pc(free / 4))
+                self.assertGreaterEqual(plan["slots"], FACTS[name]["topk"], (name, free / 4))
+
+    def test_small_pc_is_told_why(self):
+        plan = planner.make_plan(FACTS["qwen3.6"], pc(0.8))
+        self.assertFalse(plan["ok"])
+        self.assertIn("free RAM", plan["problems"][0])
+
+    def test_no_card_old_card_busy_card(self):
+        for snap in (pc(8, vram_free=None), pc(8, compute=6.1), pc(8, vram_free=1.0)):
+            plan = planner.make_plan(FACTS["qwen3.6"], snap)
+            self.assertEqual(plan["env"]["COLI_CUDA"], "0")
+            self.assertNotIn("CUDA_EXPERT_GB", plan["env"])
+
+    def test_second_card(self):
+        snap = pc(16, compute=6.1)
+        snap["gpus"].append({"name": "b", "total": 12 * GIB, "free": 11 * GIB, "compute": 8.9, "driver": "1"})
+        self.assertEqual(planner.make_plan(FACTS["qwen3.6"], snap)["env"]["COLI_GPUS"], "1")
+
+    def test_unknown_family_and_old_processor(self):
+        self.assertFalse(planner.make_plan({**FACTS["qwen3.6"], "arch": "llama"}, pc(8))["ok"])
+        self.assertFalse(planner.make_plan(FACTS["qwen3.6"], pc(8, avx2=False))["ok"])
+
+
+class Profiler(unittest.TestCase):
+    def test_gpu_rows(self):
+        rows = profiler.parse_gpus("NVIDIA GeForce GTX 1650, 4096, 3950, 7.5, 610.88\n"
+                                   "Old, [N/A], [N/A], [N/A], 1\nNVIDIA-SMI has failed\n")
+        self.assertEqual([(r["name"], r["free"], r["compute"]) for r in rows],
+                         [("NVIDIA GeForce GTX 1650", 3950 << 20, 7.5)])
+
+    @unittest.skipUnless(os.name == "nt", "Windows")
+    def test_this_pc(self):
+        ram = profiler.memory()
+        self.assertTrue(0 < ram["free"] < ram["total"])
+        mine = [p for p in profiler.processes() if p["pid"] == os.getpid()]
+        self.assertEqual(len(mine), 1)
+        self.assertTrue((1 << 20) < mine[0]["ram"] < ram["total"])
+        self.assertTrue(mine[0]["name"].lower().startswith("python"))
+
+    def test_by_program(self):
+        got = profiler.by_program([{"name": "A.exe", "ram": 1, "pid": 1}, {"name": "b.exe", "ram": 5, "pid": 2},
+                                   {"name": "a.exe", "ram": 7, "pid": 3}])
+        self.assertEqual([(g["name"], g["ram"], g["count"]) for g in got], [("A.exe", 8, 2), ("b.exe", 5, 1)])
+
+
+class Download(unittest.TestCase):
+    """Against a server on this PC that drops the connection, ignores ranges, or sends wrong bytes."""
+    BODY = os.urandom(3_500_000)
+
+    def setUp(self):
+        test = self
+        self.drops, self.ranges, self.body = 0, True, self.BODY
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                if self.path == "/missing":
+                    return self.send_error(404)
+                m = re.fullmatch(r"bytes=(\d+)-", self.headers.get("Range") or "")
+                start = int(m[1]) if m and test.ranges else 0
+                data = test.body[start:]
+                self.send_response(206 if m and test.ranges else 200)
+                self.send_header("Content-Length", str(len(data)))
+                if m and test.ranges:
+                    self.send_header("Content-Range", f"bytes {start}-{len(test.body) - 1}/{len(test.body)}")
+                self.end_headers()
+                if test.drops:
+                    test.drops -= 1
+                    data = data[:1_200_000]
+                self.wfile.write(data)
+                self.close_connection = True
+
+            def log_message(self, *a):
+                pass
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dest = os.path.join(self.tmp.name, "sub", "m.gguf")
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.tmp.cleanup()
+
+    def get(self, path="/m", **kw):
+        return hf_download.download(f"http://127.0.0.1:{self.server.server_port}{path}", self.dest, len(self.BODY),
+                                    hashlib.sha256(self.BODY).hexdigest(), backoff=(0,), **kw)
+
+    def whole(self):
+        self.assertEqual(Path(self.dest).read_bytes(), self.BODY)
+        self.assertFalse(os.path.exists(self.dest + ".part"))
+
+    def test_plain_then_present(self):
+        self.assertEqual(self.get(), "downloaded")
+        self.whole()
+        self.assertEqual(self.get(), "present")
+
+    def test_dropped_connections(self):
+        self.drops = 2
+        self.get()
+        self.whole()
+
+    def test_resume_from_part(self):
+        os.makedirs(os.path.dirname(self.dest))
+        Path(self.dest + ".part").write_bytes(self.BODY[:2_000_000])
+        seen = []
+        self.get(progress=lambda done, size, fresh: seen.append(fresh))
+        self.whole()
+        self.assertEqual(seen[-1], len(self.BODY) - 2_000_000)
+
+    def test_server_without_ranges(self):
+        os.makedirs(os.path.dirname(self.dest))
+        Path(self.dest + ".part").write_bytes(b"x" * 1000)
+        self.ranges = False
+        self.get()
+        self.whole()
+
+    def test_wrong_bytes_are_not_kept(self):
+        self.body = bytes(len(self.BODY))
+        with self.assertRaises(hf_download.DownloadError):
+            self.get()
+        self.assertFalse(os.path.exists(self.dest) or os.path.exists(self.dest + ".part"))
+
+    def test_missing_file(self):
+        with self.assertRaises(hf_download.DownloadError):
+            self.get("/missing")
+
+
+def write_gguf(path, meta, tensors):
+    """A small GGUF: meta values are str or int, tensors {name: (dims, F32 bytes)}."""
+    text = lambda t: struct.pack("<Q", len(t.encode())) + t.encode()
+    head = struct.pack("<4sIQQ", b"GGUF", 3, len(tensors), len(meta))
+    for key, value in meta.items():
+        head += text(key) + (struct.pack("<I", 8) + text(value) if isinstance(value, str) else struct.pack("<II", 4, value))
+    data = b""
+    for name, (dims, raw) in tensors.items():
+        head += text(name) + struct.pack(f"<I{len(dims)}QIQ", len(dims), *dims, 0, len(data))
+        data += raw + bytes(-len(raw) % 32)
+    path.write_bytes(head + bytes(-len(head) % 32) + data)
+
+
+class Chat(unittest.TestCase):
+    """Against a server on this PC that answers like the engine's."""
+    def setUp(self):
+        test = self
+        self.seen, self.fail = [], None
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.answer(200, b'{"data": [{"id": "tiny"}]}')
+
+            def do_POST(self):
+                test.seen.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+                if test.fail:
+                    return self.answer(400, json.dumps({"error": {"message": test.fail}}).encode())
+                events = [{"choices": [{"delta": {"reasoning_content": "hmm"}}]}, {"choices": [{"delta": {"content": "caf"}}]},
+                          {"choices": [{"delta": {"content": "\u00e9"}}]}, {"choices": [], "usage": {"completion_tokens": 3}}]
+                self.answer(200, b"".join(b"data: " + json.dumps(e).encode() + b"\n\n" for e in events) + b"data: [DONE]\n\n")
+
+            def answer(self, code, body):
+                self.send_response(code)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *a):
+                pass
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.port = self.server.server_port
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+    def type(self, *lines):
+        out, real = io.StringIO(), sys.stdin
+        sys.stdin = io.StringIO("".join(line + "\n" for line in lines))
+        try:
+            with contextlib.redirect_stdout(out):
+                chat.talk_to(self.port, "tiny")
+        finally:
+            sys.stdin = real
+        return out.getvalue()
+
+    def test_conversation_is_kept_and_cleared(self):
+        out = self.type("one", "two", "/new", "three", "/exit", "never sent")
+        self.assertIn("(thinking) hmm\n\ncaf\u00e9", out)
+        self.assertEqual([[m["content"] for m in r["messages"]] for r in self.seen],
+                         [["one"], ["one", "caf\u00e9", "two"], ["three"]])
+
+    def test_several_lines_and_paths(self):
+        self.type('"""def f():', "    return 1", '"""', "/home/me/x.py is what?", "/oops")
+        self.assertEqual([r["messages"][-1]["content"] for r in self.seen], ["def f():\n    return 1", "/home/me/x.py is what?"])
+
+    def test_refused_message_is_dropped(self):
+        self.fail = "prompt too long"
+        self.assertIn("No reply: prompt too long", self.type("one"))
+        self.type("two")
+        self.assertEqual(len(self.seen[-1]["messages"]), 1)
+
+    def test_nothing_running(self):
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            self.assertIsNone(chat.running_model(s.getsockname()[1], timeout=1))
+
+
+class SplitModel(unittest.TestCase):
+    """A model in three parts is the same model as in one file."""
+    META = {"general.architecture": "qwen3moe", "general.name": "Tiny", "qwen3moe.block_count": 2,
+            "qwen3moe.expert_count": 4, "qwen3moe.expert_used_count": 2}
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        os.environ["SPARECORE_ENGINE_HOME"] = str(Path(self.tmp.name) / "home")
+        self.folder = Path(self.tmp.name).resolve() / "my models"
+        self.folder.mkdir()
+        tensors = {"token_embd.weight": ((8, 16), os.urandom(512)), "output.weight": ((8, 16), os.urandom(512))}
+        for layer in range(2):
+            for kind in ("gate", "up", "down"):
+                tensors[f"blk.{layer}.ffn_{kind}_exps.weight"] = ((8, 8, 4), os.urandom(1024))
+        self.whole = self.folder / "Tiny.gguf"
+        write_gguf(self.whole, self.META, tensors)
+        names = list(tensors)
+        self.parts = [self.folder / f"Tiny-Q4-{i:05d}-of-00003.gguf" for i in (1, 2, 3)]
+        for i, part in enumerate(self.parts):
+            meta = {**(self.META if i == 0 else {}), "split.no": i, "split.count": 3}
+            write_gguf(part, meta, {n: tensors[n] for n in names[i::3]})
+
+    def tearDown(self):
+        del os.environ["SPARECORE_ENGINE_HOME"]
+        self.tmp.cleanup()
+
+    def test_any_part_names_the_whole_model(self):
+        for part in self.parts:
+            self.assertEqual(cli.parts_of(part), self.parts)
+            self.assertEqual(cli.read_facts(part), cli.read_facts(self.whole))
+        self.assertEqual(cli.parts_of(self.whole), [self.whole])
+        self.assertEqual(cli.total_size(self.parts[1]), sum(p.stat().st_size for p in self.parts))
+
+    def test_added_once_from_the_first_part(self):
+        made = []
+
+        def prepare(source, folder, facts, extra, link=False):
+            made.append(source)
+            cli.write_json(folder / "gguf.json", {"gguf": str(source), "size": cli.total_size(source)})
+            cli.write_json(folder / cli.MARK, {"facts": facts, **extra})
+        real, cli.prepare = cli.prepare, prepare
+        try:
+            folders = {cli.add_file(part, yes=True) for part in (self.parts[2], self.parts[0], self.parts[1])}
+        finally:
+            cli.prepare = real
+        self.assertEqual(made, [self.parts[0]])
+        self.assertEqual([f.name for f in folders], ["tiny-q4"])
+        self.assertEqual(cli.model_file(folders.pop()), self.parts[0])
+
+    def test_missing_part_is_named(self):
+        self.parts[1].unlink()
+        with self.assertRaisesRegex(cli.Stop, "Tiny-Q4-00002-of-00003.gguf"):
+            cli.add_file(self.parts[0], yes=True)
+
+    def test_renamed_part_is_not_taken_for_a_model(self):
+        lone = self.parts[0].rename(self.folder / "lone.gguf")
+        with self.assertRaisesRegex(cli.Stop, "one of 3 parts"):
+            cli.add_file(lone, yes=True)
+
+    def test_impossible_numbers(self):
+        for name in ("X-00000-of-00000.gguf", "X-00004-of-00003.gguf"):
+            with self.assertRaises(cli.Stop):
+                cli.parts_of(self.folder / name)
+
+
+class Cli(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        os.environ["SPARECORE_ENGINE_HOME"] = self.tmp.name
+
+    def tearDown(self):
+        del os.environ["SPARECORE_ENGINE_HOME"]
+        self.tmp.cleanup()
+
+    def test_catalog_is_whole(self):
+        for m in cli.catalog():
+            self.assertRegex(m["sha256"], r"^[0-9a-f]{64}$")
+            self.assertRegex(m["revision"], r"^[0-9a-f]{40}$")
+            self.assertIn(m["status"], ("verified", "experimental"))
+            self.assertIn(m["facts"]["arch"], planner.ENGINE_ARCHES)
+            self.assertLess(sum(m["facts"][k] for k in ("expert_bytes", "embed_bytes", "dense_bytes")), m["size"])
+
+    def test_engine_defaults(self):
+        table = cli.engine_defaults()
+        self.assertEqual(table["COLI_CUDA"], "1")
+        self.assertGreater(len(table), 15)
+
+    def test_remove_stays_inside_the_models_folder(self):
+        outside = Path(self.tmp.name) / "outside"
+        (outside / "download").mkdir(parents=True)
+        self.assertEqual(cli.main(["remove", "..\\outside", "--yes"]), 1)
+        self.assertEqual(cli.main(["remove", str(outside), "--yes"]), 1)
+        self.assertTrue(outside.is_dir())
+
+    def test_no_keyboard_means_no(self):
+        folder = Path(self.tmp.name) / "models" / "m" / "download"
+        folder.mkdir(parents=True)
+        for command in (["remove", "m"], []):
+            done = subprocess.run([sys.executable, str(ROOT / "app" / "cli.py"), *command], stdin=subprocess.DEVNULL,
+                                  capture_output=True, text=True, timeout=60)
+            self.assertNotIn("Traceback", done.stderr)
+        self.assertTrue(folder.is_dir())
+
+    @unittest.skipUnless(os.name == "nt", "Windows")
+    def test_server_ends_with_a_killed_chat(self):
+        """chat is killed: the server it started, and the engine that one started, must not stay behind."""
+        engine = "import time; time.sleep(60)"
+        server = f"import subprocess,sys,time; p=subprocess.Popen([sys.executable,'-c',{engine!r}]); print(p.pid,flush=True); time.sleep(60)"
+        parent = (f"import sys,subprocess,time; sys.path.insert(0,{str(ROOT / 'app')!r}); import cli; "
+                  f"p=subprocess.Popen([sys.executable,'-c',{server!r}]); job=cli.tie_to_this_program(p); "
+                  "print(p.pid if job else 'no job',flush=True); time.sleep(60)")
+        with subprocess.Popen([sys.executable, "-c", parent], stdout=subprocess.PIPE, text=True) as chat_program:
+            pids = {int(chat_program.stdout.readline()) for _ in range(2)}
+            alive = lambda: pids & {p["pid"] for p in profiler.processes()}
+            self.assertEqual(alive(), pids)
+            chat_program.kill()
+            for _ in range(50):
+                if not alive():
+                    break
+                time.sleep(0.1)
+            self.assertFalse(alive())
+
+    def test_unknown_model_and_option(self):
+        self.assertEqual(cli.main(["run", "nothing-like-this"]), 1)
+        with self.assertRaises(SystemExit):
+            cli.main(["list", "--nope"])
+
+    def test_not_a_gguf(self):
+        bad = Path(self.tmp.name) / "bad.gguf"
+        bad.write_bytes(b"hello")
+        self.assertEqual(cli.main(["run", str(bad)]), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()
