@@ -1,8 +1,5 @@
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.svg">
-    <img src="assets/logo-light.svg" width="330" alt="SpareCore">
-  </picture>
+  <img src="assets/banner.svg" width="820" alt="SpareCore. Big AI models. Small laptops.">
 </p>
 
 <h3 align="center">Run a 35B model on a laptop with a 4 GB graphics card.</h3>
@@ -13,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/AvichalKhanna/sparecore/releases/latest"><img src="https://img.shields.io/github/v/release/AvichalKhanna/sparecore?label=download&color=1f7a52" alt="Download"></a>
+  <a href="https://github.com/AvichalKhanna/sparecore/releases/latest"><img src="https://img.shields.io/github/v/release/AvichalKhanna/sparecore?label=download&color=22a06b" alt="Download"></a>
   <a href="LICENSE"><img src="https://img.shields.io/github/license/AvichalKhanna/sparecore" alt="Apache 2.0 license"></a>
   <img src="https://img.shields.io/badge/Windows-NVIDIA-555" alt="For Windows and NVIDIA cards">
   <a href="https://avichalkhanna.github.io/sparecore/"><img src="https://img.shields.io/badge/website-avichalkhanna.github.io%2Fsparecore-1f6feb" alt="Website"></a>
@@ -24,10 +21,7 @@ mixture-of-experts model uses only a few of its parts for each word. SpareCore k
 card and in RAM, and reads the others from the SSD when they are needed.
 
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/speed-dark.svg">
-    <img src="assets/speed-light.svg" width="740" alt="Tokens written per second on the same laptop: SpareCore 11.5, llama.cpp 4.3, Colibri 3.5">
-  </picture>
+  <img src="assets/speed.svg" width="764" alt="Tokens written per second on the same laptop: SpareCore 11.5, llama.cpp 4.3, Colibri 3.5">
 </p>
 
 **About 2.6 times as fast as llama.cpp at writing**, on the one laptop we tested. [How it was measured](docs/benchmarks.md)
