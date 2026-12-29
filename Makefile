@@ -118,6 +118,7 @@ $(OBJ)/test_metal_decoders: tests/test_metal_decoders.cpp tests/metal_decoders_r
 # the Metal kernels on this Mac's GPU
 test-metal-kernels: $(OBJ)/test_qwen36_kernels
 	$(OBJ)/test_qwen36_kernels
+	QWEN36_IDS_ROWS=4 QWEN36_DENSE_ROWS=4 $(OBJ)/test_qwen36_kernels
 $(OBJ)/test_qwen36_kernels: tests/test_qwen36_kernels.c $(OBJ)/qwen36_metal.o
 	$(CC) $(CFLAGS) -std=gnu2x $^ -o $@ $(LDLIBS)
 

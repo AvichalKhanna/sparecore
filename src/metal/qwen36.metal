@@ -3048,7 +3048,7 @@ kernel void q36_dot_gq_row32(device const uchar *w [[buffer(0)]],
 }
 
 // q36_dot_gq_row32's products, 4 outputs a SIMD group: the four rows' reads go out together, and each row's sum is
-// q36_dot_gq_row32's to the bit (QWEN36_DENSE_ROWS=1 keeps one output a group, to compare).
+// q36_dot_gq_row32's to the bit. Taken with QWEN36_DENSE_ROWS=4.
 kernel void q36_dot_gq_row32_r4(device const uchar *w [[buffer(0)]],
                                 device const int *tab [[buffer(1)]],
                                 device const float *x [[buffer(2)]],
@@ -3366,7 +3366,7 @@ Q36_EXPERT_GQ_IDS(q36_expert_down_gq_ids32, q36_down_gq_lanes, 32, h, y, H)
 // The same products, NR rows a lane group (gate_up: NR rows of gate and the same rows of up; down: NR rows), lpr
 // lanes a row over its steps of 32 inputs: a step's inputs are loaded once for the group's rows, and the rows' decodes
 // are independent work while the table reads wait. A row's sum is its own lanes' in a fixed order, so a choice's bits
-// do not depend on the others. The plain _ids kernels above take one row a lane group (QWEN36_IDS_ROWS=1).
+// do not depend on the others. Taken with QWEN36_IDS_ROWS=4; the plain _ids kernels above are the default.
 template <uint NR>
 inline void q36_gate_up_ids_rows(device const float *x, device float *h, constant q36_expert_gq_args &p,
                                  device const uchar *w, uint choice, device const int *tab, uint tx, ushort lane) {

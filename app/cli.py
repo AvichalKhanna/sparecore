@@ -10,6 +10,7 @@
   sparecore models [FOLDER]    show or change the folder models are kept in
   sparecore update             install the newest version over this one (models and settings stay)
   sparecore cleanup            close programs that use a lot of RAM: you pick which, nothing closes without asking
+  sparecore bench [MODEL]      the writing speed of the engine's kernel choices, one after the other
 """
 import argparse
 import json
@@ -22,6 +23,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.request
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -639,6 +641,61 @@ def cleanup(args):
         say(f"RAM: {gb(after)} free now" + (f", {gb(after - before)} more than before." if after > before else "."))
 
 
+BENCH = (("default", {}),
+         ("several rows: experts", {"QWEN36_IDS_ROWS": "4"}),
+         ("several rows: dense", {"QWEN36_DENSE_ROWS": "4"}),
+         ("several rows: both", {"QWEN36_IDS_ROWS": "4", "QWEN36_DENSE_ROWS": "4"}),
+         ("experts through the cache", {"QWEN36_RESIDENT": "0"}))
+BENCH_PROMPT = "Write a long, detailed story about a lighthouse keeper and a storm. At least 600 words."
+
+
+def bench(args):
+    """Each kernel choice in turn: the model started with it, one long answer, and the speed the engine measured
+    while writing (its decode line in the log). The same model, prompt and settings for all of them."""
+    if not args.model and not pick(args):
+        return
+    folder, name, _, plan = plan_start(args)
+    log = home() / "bench.log"
+    results = []
+    for label, env in BENCH[:args.runs]:
+        say(f"\n{label}: starting {name}...")
+        with open(log, "wb") as out:
+            server = subprocess.Popen([sys.executable, str(ROOT / "app" / "cli.py"), "run", str(folder), "--port",
+                                       str(args.port), *(["--force"] if args.force else [])],
+                                      env={**os.environ, "SPARECORE_NO_UPDATE_CHECK": "1", **env},
+                                      stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
+                                      **({"start_new_session": True} if os.name != "nt" else
+                                         {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}))
+        speed = None
+        try:
+            started = time.monotonic()
+            while not (model := chat.running_model(args.port)):
+                if server.poll() is not None or time.monotonic() - started > 900:
+                    raise Stop(f"{name} did not start. The end of {log}:\n{log_tail(log)}")
+                time.sleep(0.5)
+            say("  writing...")
+            body = json.dumps({"model": model, "max_tokens": args.tokens, "stream": False,
+                               "messages": [{"role": "user", "content": BENCH_PROMPT}]}).encode()
+            request = urllib.request.Request(f"http://127.0.0.1:{args.port}/v1/chat/completions", body,
+                                             {"Content-Type": "application/json"})
+            t0 = time.monotonic()
+            with urllib.request.urlopen(request, timeout=1800) as r:
+                answer = json.load(r)
+            took = time.monotonic() - t0
+            made = (answer.get("usage") or {}).get("completion_tokens") or 0
+            lines = re.findall(r"\[qwen36-metal\] decode: (\d+) tokens, ([0-9.]+) tok/s.*", log.read_text(errors="replace"))
+            # the engine's own measure of writing; without it (not the Mac's GPU), the answer's tokens over its time
+            speed = float(lines[-1][1]) if lines else (made / took if made and took > 0 else None)
+        finally:
+            stop_server(server)
+        results.append((label, speed))
+        say(f"  {label}: " + (f"{speed:.1f} words (tokens) a second" if speed else "no speed line in the log"))
+    say("\nResults (the engine's own measure while writing):")
+    for label, speed in results:
+        say(f"  {label:28} " + (f"{speed:6.1f} tok/s" if speed else "     -"))
+    say(f"The last run's log: {log}")
+
+
 def remove(args):
     info = installed().get(args.model.lower())
     folder = info["folder"] if info else models_dir() / args.model.lower()
@@ -804,6 +861,14 @@ def parser():
     p.add_argument("folder", nargs="?")
     p.set_defaults(call=models_folder)
     sub.add_parser("update", help="install the newest version over this one").set_defaults(call=update)
+    p = sub.add_parser("bench", help="the writing speed of the engine's kernel choices")
+    p.add_argument("model", nargs="?")
+    p.add_argument("--port", type=int, default=8765)
+    p.add_argument("--tokens", type=int, default=400, help="how long an answer to time")
+    p.add_argument("--runs", type=int, default=len(BENCH), help="how many of the choices to time, from the first")
+    p.add_argument("--force", action="store_true")
+    p.add_argument("--yes", action="store_true")
+    p.set_defaults(call=bench, cpu=False, igpu=False, dry_run=False, link=False, ctx=None)
     p = sub.add_parser("cleanup", help="close programs that use a lot of RAM (you choose which)")
     p.add_argument("--top", type=int, default=12, help="how many programs to show")
     p.set_defaults(call=cleanup)

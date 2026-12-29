@@ -1506,10 +1506,10 @@ int q36_dot_gq(q36_tensor *y, q36_tensor *x, q36_tensor *w, int type, float scal
                          q36_gq_lanes(type, in)};
         /* fast mode: decode and verifies on q36_gq_lanes lanes a row (the one-row 32-lane kernel where it fits),
          * prompt batches on the matrix units */
-        static int one = -1;   /* QWEN36_DENSE_ROWS=1: one output a SIMD group in decode, to compare */
+        static int one = -1;   /* one output a SIMD group in decode; QWEN36_DENSE_ROWS=4 takes four, to compare */
         if (one < 0) {
             const char *v = getenv("QWEN36_DENSE_ROWS");
-            one = v && !strcmp(v, "1");
+            one = !(v && !strcmp(v, "4"));
         }
         int k = g_exact ? K_DOT_GQ_EXACT : rows == 1 && a.lpr == 32 ? (one ? K_DOT_GQ_ROW32 : K_DOT_GQ_ROW32_R4)
                 : rows <= 8 ? K_DOT_GQ_VEC
@@ -1631,11 +1631,12 @@ static int q36_experts_gq_ids(int gate_up, q36_tensor *out, uint64_t out_bytes, 
         memcpy(a.su, t->su, sizeof a.su);
         memcpy(a.sd, t->sd, sizeof a.sd);
         struct { uint64_t stride; uint32_t E, pad; } r = {stride, (uint32_t)count, 0};
-        /* NR rows a lane group (4 for gate_up, 8 for down); QWEN36_IDS_ROWS=1 keeps one, to compare */
+        /* one row a lane group; QWEN36_IDS_ROWS=4 takes NR rows (4 for gate_up, 8 for down), slower on an M5 Pro
+         * as first written (35 tok/s instead of 50, a friend's run of 0.1.9) */
         static int one = -1;
         if (one < 0) {
             const char *v = getenv("QWEN36_IDS_ROWS");
-            one = v && !strcmp(v, "1");
+            one = !(v && !strcmp(v, "4"));
         }
         uint32_t nr = one ? 1 : gate_up ? 4 : 8;
         int kernel = !one ? (gate_up ? K_EXPERT_GATE_UP_GQ_IDS_R4 : K_EXPERT_DOWN_GQ_IDS_R8)
