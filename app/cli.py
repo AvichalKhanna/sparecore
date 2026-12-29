@@ -458,7 +458,9 @@ def run(args):
     if args.dry_run:
         say(json.dumps(plan["env"], indent=1))
         return
-    settings = {**engine_defaults(), **plan["env"]}
+    # what sparecore bench measured fastest on this computer, unless the bench itself is running
+    tuned = {} if os.environ.get("SPARECORE_NO_TUNE") else (config().get("tuned") or {})
+    settings = {**engine_defaults(), **plan["env"], **tuned}
     if args.ctx:
         settings["Q36_MAXT"] = str(args.ctx)
     for key, value in settings.items():
@@ -647,8 +649,10 @@ def cleanup(args):
 
 
 BENCH = (("default", {}),
-         ("x kept for 4 rows (llama.cpp's way)", {"QWEN36_KQ": "1"}),
-         ("x kept + 2 groups", {"QWEN36_KQ": "1", "QWEN36_SG": "2"}),
+         ("router 4 rows", {"QWEN36_ROUTER4": "1"}),
+         ("attention steps merged", {"QWEN36_ATTN_FUSE": "1"}),
+         ("router + attention", {"QWEN36_ROUTER4": "1", "QWEN36_ATTN_FUSE": "1"}),
+         ("router + attention + 2 groups", {"QWEN36_ROUTER4": "1", "QWEN36_ATTN_FUSE": "1", "QWEN36_SG": "2"}),
          ("each kernel timed (slow)", {"QWEN36_PROFILE": "1"}))
 BENCH_PROMPT = "Write a long, detailed story about a lighthouse keeper and a storm. At least 600 words."
 
@@ -661,7 +665,7 @@ def bench(args):
     folder, name, _, plan = plan_start(args)
     log = home() / "bench.log"
     log.write_bytes(b"")   # this bench's runs, one after another
-    results = []
+    results, words = [], {}
     for label, env in BENCH[:args.runs]:
         # the last run's engine has to be gone first: two would fight over the memory
         until = time.monotonic() + 60
@@ -674,7 +678,8 @@ def bench(args):
             out.flush()
             server = subprocess.Popen([sys.executable, str(ROOT / "app" / "cli.py"), "run", str(folder), "--port",
                                        str(args.port), *(["--force"] if args.force else [])],
-                                      env={**os.environ, "SPARECORE_NO_UPDATE_CHECK": "1", **env},
+                                      env={**os.environ, "SPARECORE_NO_UPDATE_CHECK": "1", "SPARECORE_NO_TUNE": "1",
+                                           **env},
                                       stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
                                       **({"start_new_session": True} if os.name != "nt" else
                                          {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}))
@@ -690,7 +695,7 @@ def bench(args):
                 results.append((label, None))
                 continue
             say("  writing...")
-            body = json.dumps({"model": model, "max_tokens": args.tokens, "stream": False,
+            body = json.dumps({"model": model, "max_tokens": args.tokens, "stream": False, "temperature": 0,
                                "messages": [{"role": "user", "content": BENCH_PROMPT}]}).encode()
             request = urllib.request.Request(f"http://127.0.0.1:{args.port}/v1/chat/completions", body,
                                              {"Content-Type": "application/json"})
@@ -699,6 +704,8 @@ def bench(args):
                 answer = json.load(r)
             took = time.monotonic() - t0
             made = (answer.get("usage") or {}).get("completion_tokens") or 0
+            text = ((answer.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
+            words[label] = text.split()[:12]   # the same start as the default's: the choice computes right
             mine = log.read_text(errors="replace").rsplit(f"===== {label} =====", 1)[-1]   # this run's part
             lines = re.findall(r"\[qwen36-metal\] decode: \d+ tokens, ([0-9.]+) tok/s: (.*)", mine)
             # the engine's own measure of writing; without it (not the Mac's GPU), the answer's tokens over its time
@@ -718,9 +725,26 @@ def bench(args):
         if "QWEN36_PROFILE" not in env:
             say(f"  {label}: " + (f"{speed:.1f} words (tokens) a second" if speed else "no speed line in the log"))
     say("\nResults (the engine's own measure while writing):")
+    first = words.get("default")
+    same = lambda label: first is not None and words.get(label) == first
     for label, speed in results:
-        say(f"  {label:36} " + (f"{speed:6.1f} tok/s" if speed else "     -"))
-    say(f"The last run's log: {log}")
+        say(f"  {label:36} " + (f"{speed:6.1f} tok/s" if speed else "     -") +
+            ("" if label == "default" or not speed or same(label) else "   (its answer differs: not taken)"))
+    say(f"The log of every run: {log}")
+    # the fastest choice whose answer starts as the default's becomes this computer's setting for chat and run
+    if args.runs >= len(BENCH):
+        speeds = {label: speed for label, speed in results if speed}
+        base = speeds.get("default")
+        good = [(speed, label) for label, speed in speeds.items() if label == "default" or same(label)]
+        if base and good:
+            speed, label = max(good)
+            if label != "default" and speed > base * 1.02:
+                set_config(tuned=dict(dict(BENCH)[label]), tuned_label=label)
+                say(f"\nFrom now on sparecore chat and run use '{label}' on this computer ({speed:.1f} tok/s "
+                    f"against {base:.1f}). sparecore bench again measures afresh.")
+            else:
+                set_config(tuned={}, tuned_label="default")
+                say("\nThe default is the fastest here: it stays.")
 
 
 def remove(args):

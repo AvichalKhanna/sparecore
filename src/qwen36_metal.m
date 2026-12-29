@@ -67,7 +67,7 @@ enum {
     K_EXPERT_DOWN_GQ_MM4, K_EXPERT_GATE_UP_GQ_IDS, K_EXPERT_GATE_UP_GQ_IDS32, K_EXPERT_DOWN_GQ_IDS,
     K_EXPERT_DOWN_GQ_IDS16, K_EXPERT_DOWN_GQ_IDS32, K_EXPERT_GATE_UP_GQ_IDS_R4, K_EXPERT_DOWN_GQ_IDS_R8, K_DOT_GQ_ROW32_R4,
     K_EXPERT_GATE_UP_GQ_IDST, K_EXPERT_DOWN_GQ_IDST, K_ADD_RMSNORM_WIDE, K_SHARED_GATE_SCALE, K_ROUTER_PICK,
-    K_DOT_KQ, K_EXPERT_GATE_UP_KQ, K_EXPERT_DOWN_KQ, K_COUNT
+    K_DOT_KQ, K_EXPERT_GATE_UP_KQ, K_EXPERT_DOWN_KQ, K_ATTN_PREP, K_ATTN_PREP_HALF, K_DOT_F32_R4, K_COUNT
 };
 static const char *const q36_kernel_names[K_COUNT] = {
     "q36_rmsnorm", "q36_rmsnorm_fast", "q36_dot_i8", "q36_gate", "q36_add",
@@ -99,6 +99,7 @@ static const char *const q36_kernel_names[K_COUNT] = {
     "q36_expert_gate_up_gq_ids_r4", "q36_expert_down_gq_ids_r8", "q36_dot_gq_row32_r4",
     "q36_expert_gate_up_gq_idst", "q36_expert_down_gq_idst", "q36_add_rmsnorm_wide", "q36_shared_gate_scale",
     "q36_router_pick", "q36_dot_kq", "q36_expert_gate_up_kq", "q36_expert_down_kq",
+    "q36_attn_prep", "q36_attn_prep_half", "q36_dot_f32_r4",
 };
 
 static id<MTLDevice> g_device;
@@ -674,13 +675,14 @@ static void q36_groups(id<MTLComputeCommandEncoder> e, uint64_t x, uint64_t y) {
 /* q36_groups for the decode kernels whose SIMD groups each take their own outputs (the dense and expert rows):
  * QWEN36_SG=2, 4 or 8 puts that many in a threadgroup, so a GPU core holds more of them at once; the outputs and
  * their bits are the same. */
-/* QWEN36_KQ=1: decode's Q4_K and Q6_K matrices through q36_dot_kq and q36_expert_*_kq, x in registers for 4 rows,
- * two SIMD groups a threadgroup (llama.cpp's layout). */
+/* Decode's Q4_K, Q6_K and IQ4_XS matrices through q36_dot_kq and q36_expert_*_kq, x in registers for 4 rows, two
+ * SIMD groups a threadgroup (llama.cpp's layout); QWEN36_KQ=0 turns it off. Measured 30 December 2026 on an M5 Pro,
+ * Qwen3-30B-A3B IQ4_XS: 81 tok/s against 63. */
 static int q36_kq_on(void) {
     static int on = -1;
     if (on < 0) {
         const char *v = getenv("QWEN36_KQ");
-        on = v && !strcmp(v, "1");
+        on = !(v && !strcmp(v, "0"));
     }
     return on && !g_exact;
 }
@@ -1084,6 +1086,34 @@ int q36_attn_split(q36_tensor *query, q36_tensor *gate, q36_tensor *key, q36_ten
         q36_bind(e, q, 0); q36_bind(e, query, 1); q36_bind(e, gate, 2); q36_bind(e, k, 3); q36_bind(e, key, 4);
         [e setBytes:&p length:sizeof(p) atIndex:5];
         q36_threads(e, rows * qh * hd);
+    }
+    return 1;
+}
+
+int q36_attn_prep(q36_tensor *query, q36_tensor *gate, q36_tensor *key, q36_tensor *kc, q36_tensor *vc, q36_tensor *q,
+                  q36_tensor *k, q36_tensor *v, q36_tensor *qn, q36_tensor *kn, q36_tensor *rot, float eps,
+                  const q36_shape *s) {
+    uint64_t qh = (uint64_t)s->q_heads, kvh = (uint64_t)s->kv_heads, hd = (uint64_t)s->head_dim,
+             qd = (uint64_t)s->q_head_dim;
+    if (g_exact || s->rows != 1 || hd != 128 || (rot && s->rotary != 128) || !qh || !kvh || kvh > qh ||
+        s->pos >= s->cap || !q36_fits(q, qh * qd * F4) || !q36_fits(k, kvh * hd * F4) || !q36_fits(v, kvh * hd * F4) ||
+        !q36_fits(query, qh * hd * F4) || !q36_fits(key, kvh * hd * F4) || (qd > hd && !q36_fits(gate, qh * hd * F4)) ||
+        (qn && !q36_fits(qn, hd * F4)) || (kn && !q36_fits(kn, hd * F4)) || (rot && !q36_fits(rot, 64 * 2 * F4)))
+        return 0;
+    uint64_t es = q36_kv_bytes(kc, s);
+    int kernel = es == F4 ? K_ATTN_PREP : K_ATTN_PREP_HALF;
+    if (!q36_fits(vc, (uint64_t)s->kv_heads * (uint64_t)s->cap * hd * es) ||
+        g_pipe[kernel].maxTotalThreadsPerThreadgroup < 32) return 0;
+    @autoreleasepool {
+        q36_state_args p = q36_state(s);
+        struct { uint32_t flags; float eps; } a = {(qn ? 1u : 0u) | (kn ? 2u : 0u) | (rot ? 4u : 0u), eps};
+        id<MTLComputeCommandEncoder> e = q36_encoder(kernel);
+        q36_bind(e, q, 0); q36_bind(e, k, 1); q36_bind(e, v, 2); q36_bind(e, query, 3);
+        q36_bind(e, qd > hd ? gate : query, 4); q36_bind(e, key, 5); q36_bind(e, kc, 6); q36_bind(e, vc, 7);
+        q36_bind(e, qn ? qn : query, 8); q36_bind(e, kn ? kn : query, 9); q36_bind(e, rot ? rot : query, 10);
+        [e setBytes:&p length:sizeof(p) atIndex:11];
+        [e setBytes:&a length:sizeof(a) atIndex:12];
+        q36_groups(e, qh + kvh, 1);
     }
     return 1;
 }
@@ -1632,10 +1662,18 @@ int q36_dot_f32(q36_tensor *y, q36_tensor *x, q36_tensor *w, int rows, int in, i
         w->offset % 4 || !q36_fits(x, (uint64_t)rows * in * F4) || !q36_fits(y, (uint64_t)rows * out * F4)) return 0;
     @autoreleasepool {
         q36_gq_args a = {(uint32_t)rows, (uint32_t)in, (uint32_t)out, 0, 0, 1.f, 0};
-        id<MTLComputeCommandEncoder> e = q36_encoder(K_DOT_F32);
+        static int four = -1;   /* QWEN36_ROUTER4=1: q36_dot_f32_r4 for one row */
+        if (four < 0) {
+            const char *v = getenv("QWEN36_ROUTER4");
+            four = v && !strcmp(v, "1");
+        }
+        int r4 = four && !g_exact && rows == 1 && in % 4 == 0 && (w->offset | x->offset) % 16 == 0 &&
+                 g_pipe[K_DOT_F32_R4].maxTotalThreadsPerThreadgroup >= 64;
+        id<MTLComputeCommandEncoder> e = q36_encoder(r4 ? K_DOT_F32_R4 : K_DOT_F32);
         q36_bind(e, w, 0); q36_bind(e, x, 1); q36_bind(e, y, 2);
         [e setBytes:&a length:sizeof(a) atIndex:3];
-        q36_groups(e, (uint64_t)rows * out, 1);
+        if (r4) q36_groups_kq(e, (uint64_t)out, 1);
+        else q36_groups(e, (uint64_t)rows * out, 1);
     }
     return 1;
 }

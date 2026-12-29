@@ -3392,6 +3392,89 @@ kernel void q36_dot_f32(device const float *w [[buffer(0)]],
     if (lane == 0) y[z] = a;
 }
 
+// Decode's attention inputs in one dispatch (QWEN36_ATTN_FUSE=1, heads of 128, the whole head rotated): for one row,
+// a SIMD group a head, q's heads then k's: split off the query (and gate), the head's norm, the rotation, and for k
+// the cache's key and value at pos. q36_attn_split, q36_rmsnorm (mode 0), q36_attn_rope and q36_attn_kv's results,
+// the norm's sum in another order (fast mode).
+struct q36_prep_args { uint flags; float eps; };   // flags: 1 q's norm, 2 k's norm, 4 rotate
+
+template <typename KV>
+kernel void q36_attn_prep(device const float *q [[buffer(0)]], device const float *k [[buffer(1)]],
+                          device const float *v [[buffer(2)]], device float *query [[buffer(3)]],
+                          device float *gate [[buffer(4)]], device float *key [[buffer(5)]],
+                          device KV *kc [[buffer(6)]], device KV *vc [[buffer(7)]],
+                          device const float *qn [[buffer(8)]], device const float *kn [[buffer(9)]],
+                          device const float2 *rot [[buffer(10)]], constant q36_state_args &p [[buffer(11)]],
+                          constant q36_prep_args &a [[buffer(12)]], uint h [[threadgroup_position_in_grid]],
+                          ushort lane [[thread_index_in_simdgroup]]) {
+    bool isq = h < p.qh;
+    uint j = isq ? h : h - p.qh;
+    if (!isq && j >= p.kv) return;
+    device const float *src = isq ? q + ulong(j) * p.qd : k + ulong(j) * p.hd;
+    float4 x = float4(src[lane], src[lane + 32], src[lane + 64], src[lane + 96]);
+    if (isq && p.qd > p.hd)
+        for (uint m = 0; m < 4; m++) gate[ulong(j) * p.hd + lane + 32 * m] = src[p.hd + lane + 32 * m];
+    if (a.flags & (isq ? 1u : 2u)) {
+        device const float *w = isq ? qn : kn;
+        float r = 1.0f / sqrt(simd_sum(dot(x, x)) / 128.f + a.eps);
+        x = x * r * (1.0f + float4(w[lane], w[lane + 32], w[lane + 64], w[lane + 96]));
+    }
+    if (a.flags & 4u) {   // pairs (d, d + 64): a lane's elements 0 and 2, 1 and 3
+        float2 r0 = rot[lane], r1 = rot[lane + 32];
+        float4 y = x;
+        x.x = y.x * r0.x - y.z * r0.y;
+        x.z = y.x * r0.y + y.z * r0.x;
+        x.y = y.y * r1.x - y.w * r1.y;
+        x.w = y.y * r1.y + y.w * r1.x;
+    }
+    device float *dst = (isq ? query : key) + ulong(j) * p.hd;
+    for (uint m = 0; m < 4; m++) dst[lane + 32 * m] = x[m];
+    if (!isq) {
+        ulong at = (ulong(j) * p.cap + p.pos) * p.hd;
+        device const float *vv = v + ulong(j) * p.hd;
+        for (uint m = 0; m < 4; m++) {
+            kc[at + lane + 32 * m] = KV(x[m]);
+            vc[at + lane + 32 * m] = KV(vv[lane + 32 * m]);
+        }
+    }
+}
+template [[host_name("q36_attn_prep")]] kernel void q36_attn_prep<float>(
+    device const float *, device const float *, device const float *, device float *, device float *, device float *,
+    device float *, device float *, device const float *, device const float *, device const float2 *,
+    constant q36_state_args &, constant q36_prep_args &, uint, ushort);
+template [[host_name("q36_attn_prep_half")]] kernel void q36_attn_prep<half>(
+    device const float *, device const float *, device const float *, device float *, device float *, device float *,
+    device half *, device half *, device const float *, device const float *, device const float2 *,
+    constant q36_state_args &, constant q36_prep_args &, uint, ushort);
+
+// y = w x for one row of x in floats (the router), 4 outputs a SIMD group with x read once for them, four floats a
+// load (QWEN36_ROUTER4=1; in % 4 == 0). Another order of additions than q36_dot_f32 (fast mode).
+kernel void q36_dot_f32_r4(device const float *w [[buffer(0)]],
+                           device const float *x [[buffer(1)]],
+                           device float *y [[buffer(2)]],
+                           constant q36_gq_args &p [[buffer(3)]],
+                           uint tg [[threadgroup_position_in_grid]],
+                           ushort lane [[thread_index_in_simdgroup]],
+                           ushort sgi [[simdgroup_index_in_threadgroup]], ushort nsg [[simdgroups_per_threadgroup]]) {
+    uint o0 = (tg * nsg + sgi) * 4;
+    if (o0 >= p.out) return;
+    uint n4 = p.in / 4;
+    device const float4 *x4 = (device const float4 *)x;
+    device const float4 *w0 = (device const float4 *)(w + ulong(min(o0, p.out - 1)) * p.in);
+    device const float4 *w1 = (device const float4 *)(w + ulong(min(o0 + 1, p.out - 1)) * p.in);
+    device const float4 *w2 = (device const float4 *)(w + ulong(min(o0 + 2, p.out - 1)) * p.in);
+    device const float4 *w3 = (device const float4 *)(w + ulong(min(o0 + 3, p.out - 1)) * p.in);
+    float4 a = 0;
+    for (uint i = lane; i < n4; i += 32) {
+        float4 xv = x4[i];
+        a += float4(dot(xv, w0[i]), dot(xv, w1[i]), dot(xv, w2[i]), dot(xv, w3[i]));
+    }
+    for (uint r = 0; r < 4; r++) {
+        float s = simd_sum(a[r]);
+        if (lane == 0 && o0 + r < p.out) y[o0 + r] = s;
+    }
+}
+
 // A GGUF's routed experts. A slot holds an expert's three matrices as the file's rows, gate | up |
 // down, each of the type of the layer's tensor; the slot's scales (".scale" companions, else 1) are
 // in the arguments, by slot. Bound and paired as q36_expert_gate_up. Exact mode: one thread per

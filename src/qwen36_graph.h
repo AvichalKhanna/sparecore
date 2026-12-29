@@ -942,6 +942,15 @@ static int qg_fuse(void) {
     return on;
 }
 
+static int qg_attn_fuse(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *v = getenv("QWEN36_ATTN_FUSE");
+        on = v && !strcmp(v, "1") && !q36_gpu_is_exact();
+    }
+    return on;
+}
+
 static int qg_shared_gpu(Model *m, Qwen36Graph *g, QgLayer *L, int rows) {
     int H = m->c.hidden, SI = m->c.shared_inter;
     if (SI < 1) return 1;   /* Qwen3: no shared expert, g->shared stays zero (qg_rows) */
@@ -1448,12 +1457,19 @@ static int qg_trunk(Model *m, Qwen36Graph *g, QgTrunk *t, int il, int rows, int 
         if (cpu) ok = ok && q36_gpu_flush() && qg_mm(t->key, t->normal, &L->k, rows) && qg_mm(t->p2, t->normal, &L->v, rows);
         else
             ok = ok && qg_mm(t->p0, t->normal, &L->q, rows) && qg_mm(t->p1, t->normal, &L->k, rows) &&
-                 qg_mm(t->p2, t->normal, &L->v, rows) && q36_attn_split(t->query, t->gate, t->key, t->p0, t->p1, &s);
-        if (ok && L->qn) ok = q36_rmsnorm(t->query, t->query, L->qn, rows * c->q_heads, c->head_dim, c->eps, 0);
-        if (ok && L->kn) ok = q36_rmsnorm(t->key, t->key, L->kn, rows * c->kv_heads, c->head_dim, c->eps, 0);
-        if (ok && c->rotary_dim)
-            ok = q36_attn_rope(t->query, t->rot, c->q_heads, &s) && q36_attn_rope(t->key, t->rot, c->kv_heads, &s);
-        ok = ok && q36_attn_kv(L->kc, L->vc, t->key, t->p2, &s);
+                 qg_mm(t->p2, t->normal, &L->v, rows);
+        /* QWEN36_ATTN_FUSE=1: the split, the heads' norms, the rotation and the cache's write in one dispatch */
+        int prepped = ok && !cpu && qg_attn_fuse() &&
+                      q36_attn_prep(t->query, t->gate, t->key, L->kc, L->vc, t->p0, t->p1, t->p2, L->qn, L->kn,
+                                    c->rotary_dim ? t->rot : NULL, c->eps, &s);
+        if (!prepped) {
+            if (!cpu) ok = ok && q36_attn_split(t->query, t->gate, t->key, t->p0, t->p1, &s);
+            if (ok && L->qn) ok = q36_rmsnorm(t->query, t->query, L->qn, rows * c->q_heads, c->head_dim, c->eps, 0);
+            if (ok && L->kn) ok = q36_rmsnorm(t->key, t->key, L->kn, rows * c->kv_heads, c->head_dim, c->eps, 0);
+            if (ok && c->rotary_dim)
+                ok = q36_attn_rope(t->query, t->rot, c->q_heads, &s) && q36_attn_rope(t->key, t->rot, c->kv_heads, &s);
+            ok = ok && q36_attn_kv(L->kc, L->vc, t->key, t->p2, &s);
+        }
         /* In a long prompt the CPU also takes the attention of the last rows. */
         int arows = cpu ? qg_cpu_attn_rows(g, c, rows, pos) : 0, amark = arows && ok ? q36_gpu_mark() : 0;
         q36_shape sa = s;

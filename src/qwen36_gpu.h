@@ -111,6 +111,12 @@ int q36_dot_i8_heads(q36_tensor *y, q36_tensor *x, q36_tensor *q, q36_tensor *sc
 int q36_dot_i8_cols(q36_tensor *y, int ldy, q36_tensor *x, q36_tensor *q, q36_tensor *sc, int rows, int in, int out);
 int q36_gate(q36_tensor *y, q36_tensor *x, q36_tensor *z, int n, int silu);
 int q36_add(q36_tensor *y, q36_tensor *x, q36_tensor *r, int n);
+/* Decode's attention inputs in one dispatch (fast mode, one row, heads of 128 rotated whole): q36_attn_split, the
+ * heads' norms (qn, kn: NULL for none), q36_attn_rope (rot: NULL for none) and q36_attn_kv. 0 with nothing encoded
+ * where it does not apply. */
+int q36_attn_prep(q36_tensor *query, q36_tensor *gate, q36_tensor *key, q36_tensor *kc, q36_tensor *vc, q36_tensor *q,
+                  q36_tensor *k, q36_tensor *v, q36_tensor *qn, q36_tensor *kn, q36_tensor *rot, float eps,
+                  const q36_shape *s);
 /* Decode's merged steps (fast mode, up to Q36_ROW_ROWS rows; 0 with nothing encoded where they do not apply):
  * sum = x + r and y = rmsnorm(sum) * (1 + w), the bits of q36_add then q36_rmsnorm; */
 int q36_add_rmsnorm(q36_tensor *sum, q36_tensor *y, q36_tensor *x, q36_tensor *r, q36_tensor *w, int rows, int dim,
