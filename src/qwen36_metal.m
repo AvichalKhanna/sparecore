@@ -387,7 +387,75 @@ void q36_map_free(q36_map *m) {
  * encoded before it, so no explicit barriers are needed. */
 static int g_concurrent;                        /* q36_gpu_concurrent */
 
+/* q36_gpu_account: the dispatches encoded and the GPU's busy time of the committed batches (GPUEndTime -
+ * GPUStartTime, gaps between dispatches inside a batch included). q36_gpu_profile: each dispatch in a batch of its
+ * own, committed and waited for, its time added to its kernel's. */
+static _Atomic uint64_t g_dispatches, g_gpu_ns;
+static int g_prof_on, g_prof_prev = -1;
+static double g_prof_ms[K_COUNT];
+static uint64_t g_prof_n[K_COUNT];
+
+static void q36_busy(id<MTLCommandBuffer> cb) {
+    double s = cb.GPUEndTime - cb.GPUStartTime;
+    if (s > 0 && s < 60) atomic_fetch_add(&g_gpu_ns, (uint64_t)(s * 1e9));
+}
+
+static void q36_prof_close(void) {
+    if (g_encoder) {
+        [g_encoder endEncoding];
+        g_encoder = nil;
+    }
+    if (g_batch) {
+        [g_batch commit];
+        [g_batch waitUntilCompleted];
+        if (g_batch.status == MTLCommandBufferStatusError) atomic_store(&g_failed, 1);
+        if (g_prof_prev >= 0) {
+            g_prof_ms[g_prof_prev] += (g_batch.GPUEndTime - g_batch.GPUStartTime) * 1e3;
+            g_prof_n[g_prof_prev]++;
+        }
+        q36_busy(g_batch);
+        g_last = nil;
+        g_batch = nil;
+    }
+    g_prof_prev = -1;
+}
+
+void q36_gpu_account(uint64_t *dispatches, double *gpu_ms) {
+    *dispatches = atomic_load(&g_dispatches);
+    *gpu_ms = (double)atomic_load(&g_gpu_ns) / 1e6;
+}
+
+void q36_gpu_profile(int on) {
+    if (g_prof_on) q36_prof_close();
+    g_prof_on = on != 0;
+}
+
+void q36_gpu_profile_report(FILE *f, int tokens) {
+    if (tokens < 1) return;
+    int order[K_COUNT], n = 0;
+    double total = 0;
+    for (int k = 0; k < K_COUNT; k++)
+        if (g_prof_n[k]) order[n++] = k, total += g_prof_ms[k];
+    for (int i = 1; i < n; i++)
+        for (int j = i; j > 0 && g_prof_ms[order[j]] > g_prof_ms[order[j - 1]]; j--) {
+            int t = order[j]; order[j] = order[j - 1]; order[j - 1] = t;
+        }
+    fprintf(f, "[qwen36-metal] QWEN36_PROFILE: %d tokens, %.2f ms a token on the GPU's kernels alone "
+               "(each timed by itself):\n", tokens, total / tokens);
+    for (int i = 0; i < n && i < 20; i++)
+        fprintf(f, "[qwen36-metal]   %-32s %7.3f ms a token  %5.1f calls a token  %5.1f%%\n",
+                q36_kernel_names[order[i]], g_prof_ms[order[i]] / tokens, (double)g_prof_n[order[i]] / tokens,
+                100 * g_prof_ms[order[i]] / (total > 0 ? total : 1));
+    memset(g_prof_ms, 0, sizeof g_prof_ms);
+    memset(g_prof_n, 0, sizeof g_prof_n);
+}
+
 static id<MTLComputeCommandEncoder> q36_encoder(int kernel) {
+    atomic_fetch_add(&g_dispatches, 1);
+    if (g_prof_on) {
+        q36_prof_close();
+        g_prof_prev = kernel;
+    }
     if (!g_encoder) {
         if (!g_batch) g_batch = [g_queue commandBuffer];
         g_encoder = [g_batch computeCommandEncoderWithDispatchType:g_concurrent ? MTLDispatchTypeConcurrent
@@ -412,6 +480,7 @@ void q36_gpu_barrier(void) {
 }
 
 int q36_gpu_flush(void) {
+    if (g_prof_on) q36_prof_close();
     if (g_encoder) {
         [g_encoder endEncoding];
         g_encoder = nil;
@@ -419,6 +488,7 @@ int q36_gpu_flush(void) {
     if (g_batch) {
         [g_batch addCompletedHandler:^(id<MTLCommandBuffer> cb) {
             if (cb.status == MTLCommandBufferStatusError) atomic_store(&g_failed, 1);
+            q36_busy(cb);
         }];
         [g_batch commit];
         g_last = g_batch;

@@ -1775,10 +1775,43 @@ static int qg_mtp_idle_prompt(const Model *m, const int *ids, int S);
  * token (projection, residual, MoE output). With the MTP head the final residual
  * of every row it reads is kept (qg_keep), a prompt's pairs go through the head,
  * and the rows left wait for the token after them (qg_mtp_draft). */
+/* Decode's own account, a line every QG_ACCOUNT_STEPS steps: the time a token takes, the GPU's busy time in it,
+ * the CPU's until the token's last wait, and the dispatches. QWEN36_PROFILE=1 also times each kernel by itself
+ * (much slower: to see where the GPU's time goes). */
+#define QG_ACCOUNT_STEPS 64
+static struct { int n; double wall, enc, gpu; uint64_t disp; } qg_dec;
+static int qg_profiling(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *v = getenv("QWEN36_PROFILE");
+        on = v && !strcmp(v, "1");
+    }
+    return on;
+}
+static void qg_account(const Qwen36Graph *g, double wall, double enc, double gpu, uint64_t disp) {
+    qg_dec.wall += wall; qg_dec.enc += enc; qg_dec.gpu += gpu; qg_dec.disp += disp;
+    if (++qg_dec.n < QG_ACCOUNT_STEPS) return;
+    double n = qg_dec.n;
+    fprintf(stderr, "[qwen36-metal] decode: %d tokens, %.1f tok/s: %.2f ms a token, the GPU busy %.2f ms of it, the CPU "
+                    "%.2f ms until its last wait, %.0f GPU dispatches a token (%s)%s\n", qg_dec.n, 1e3 * n / qg_dec.wall,
+            qg_dec.wall / n, qg_dec.gpu / n, qg_dec.enc / n, qg_dec.disp / n,
+            g->resident ? "every expert in memory" : "experts through the cache",
+            qg_profiling() ? ", each kernel timed by itself (slow)" : "");
+    if (qg_profiling()) q36_gpu_profile_report(stderr, qg_dec.n);
+    memset(&qg_dec, 0, sizeof qg_dec);
+}
+
 static int qg_forward(Model *m, const int *ids, int S, int pos, float *logits, FILE *lf) {
     Qwen36Graph *g = m->graph;
     Cfg *c = &m->c;
     int verify = g->verify;
+    int step = S == 1 && !verify;
+    double t0 = step ? now_s() : 0, gpu0 = 0, t_enc = 0;
+    uint64_t disp0 = 0;
+    if (step) {
+        q36_gpu_account(&disp0, &gpu0);
+        if (qg_profiling()) q36_gpu_profile(1);
+    }
     qas_clear(&g->ahead_advice);
     g->vadv_n = 0;
     g->guess_layer = -1;                        /* a forward's guesses are its own (QWEN36_FAST_GUESSED) */
@@ -1845,6 +1878,7 @@ static int qg_forward(Model *m, const int *ids, int S, int pos, float *logits, F
      * runs on the GPU, with ordered sums in exact mode and vector sums in
      * fast mode. It costs one more wait for the GPU per forward (also with every expert in memory, whose decode
      * keeps these bits). */
+    if (step) t_enc = now_s();
     ok = q36_gpu_sync() && ok;
     qg_settle(m, g, ok);
     qas_clear(&g->ahead_advice);
@@ -1869,6 +1903,13 @@ static int qg_forward(Model *m, const int *ids, int S, int pos, float *logits, F
     qg_prompt_done(g, &lp);
     ok = ok && qg_mm(out, last, &g->head, nl) && qg_cut(g, 5) && q36_gpu_sync();
     if (ok) memcpy(logits, q36_tensor_data(out), (size_t)nl * c->vocab * sizeof(float));
+    if (step) {
+        if (qg_profiling()) q36_gpu_profile(0);
+        uint64_t disp1;
+        double gpu1;
+        q36_gpu_account(&disp1, &gpu1);
+        qg_account(g, (now_s() - t0) * 1e3, (t_enc - t0) * 1e3, gpu1 - gpu0, disp1 - disp0);
+    }
     if (tm_on()) {      /* as on the CPU, the MoE time holds the router, the shared expert and the disk */
         const double *t = g->ms;
         tm_add(S, 0, t[0]); tm_add(S, 1, t[1]); tm_add(S, 2, t[2] + t[3] + t[4] + t[6]);

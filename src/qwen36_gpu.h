@@ -12,6 +12,7 @@
 #ifndef QWEN36_GPU_H
 #define QWEN36_GPU_H
 #include <stddef.h>
+#include <stdio.h>
 #include <stdint.h>
 #ifdef __cplusplus
 extern "C" {
@@ -21,6 +22,12 @@ typedef struct q36_tensor q36_tensor;
 typedef struct q36_map q36_map;
 
 int q36_gpu_init(void);          /* 1 ready, 0 no usable Metal device */
+/* Totals since the start: the dispatches encoded, and the GPU's busy time in the batches that completed. */
+void q36_gpu_account(uint64_t *dispatches, double *gpu_ms);
+/* While on, each dispatch runs in a batch of its own and is timed by kernel (slow: to find where the time goes);
+ * the report prints the kernels by their time per token, and starts the counts again. */
+void q36_gpu_profile(int on);
+void q36_gpu_profile_report(FILE *f, int tokens);
 /* Fast kernels for prompt batches and decode sum in another order, so their
  * results differ from the exact ones in the last bits. QWEN36_METAL_EXACT=1 (read
  * by q36_gpu_init) or q36_gpu_set_exact(1) keeps the exact kernels everywhere. */
