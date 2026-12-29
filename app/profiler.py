@@ -68,17 +68,29 @@ def memory():
             raise OSError("Windows did not report its memory")
         return {"total": status.total, "free": status.free, "commit_free": status.commit_free}
     if MAC:
-        return {"total": int(_answer("sysctl", "-n", "hw.memsize") or 0), "free": parse_vm_stat(_answer("vm_stat")),
-                "commit_free": 0}
+        total = int(_answer("sysctl", "-n", "hw.memsize") or 0)
+        return {"total": total, "free": parse_vm_stat(_answer("vm_stat"), total), "commit_free": 0}
     kb = {name: int(size) for name, size in re.findall(r"^(\w+):\s+(\d+) kB", _read("/proc/meminfo"), re.M)}
     return {"total": kb["MemTotal"] * 1024, "free": kb.get("MemAvailable", kb["MemFree"]) * 1024, "commit_free": 0}
 
 
-def parse_vm_stat(text):
-    """macOS: bytes that are free or hold only what can be read again, from vm_stat's page counts."""
+def parse_vm_stat(text, total=0):
+    """macOS: bytes the system can give a program, from vm_stat's page counts. As Activity Monitor counts it: all of
+    the memory but the programs' own (anonymous pages, less the purgeable ones), the wired pages and the compressor's.
+    Cached files count as free, also the recently used ones on the active list: a model file another engine has just
+    read (llama.cpp maps it) sits there, about all of the memory on a Mac that ran it. Without the anonymous count
+    (old macOS) or the total: the free, inactive, speculative and purgeable pages."""
     size = re.search(r"page size of (\d+) bytes", text)
-    pages = {name: int(n) for name, n in re.findall(r"^Pages ([\w ]+):\s+(\d+)\.", text, re.M)}
-    return int(size[1]) * sum(pages.get(k, 0) for k in ("free", "inactive", "speculative", "purgeable")) if size else 0
+    if not size:
+        return 0
+    page = int(size[1])
+    count = {name.lower(): int(n) for name, n in re.findall(r'^"?([A-Za-z][\w -]*?)"?:\s+(\d+)\.', text, re.M)}
+    least = page * sum(count.get("pages " + k, 0) for k in ("free", "inactive", "speculative", "purgeable"))
+    if not total or "anonymous pages" not in count or "pages wired down" not in count:
+        return least
+    held = (count["anonymous pages"] - count.get("pages purgeable", 0) + count["pages wired down"]
+            + count.get("pages occupied by compressor", 0))
+    return max(least, total - page * held)
 
 
 def battery():

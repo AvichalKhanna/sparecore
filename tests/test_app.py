@@ -167,6 +167,22 @@ class Profiler(unittest.TestCase):
         self.assertEqual(profiler.parse_vm_stat(text), 3320 * 16384)
         self.assertEqual(profiler.parse_vm_stat(""), 0)
 
+    def test_mac_memory_counts_the_file_cache(self):
+        """A 24 GB Mac just after llama.cpp read a 17 GB model: the file's pages on the active list are the system's to
+        give back, as Activity Monitor counts them (its numbers, from a Mac's vm_stat in this shape)."""
+        page, total = 16384, 24 * 2 ** 30
+        text = (f"Mach Virtual Memory Statistics: (page size of {page} bytes)\n"
+                "Pages free:                               40000.\nPages active:                            900000.\n"
+                "Pages inactive:                          280000.\nPages speculative:                        10000.\n"
+                "Pages throttled:                              0.\nPages wired down:                         150000.\n"
+                "Pages purgeable:                          20000.\n\"Translation faults\":                 123456789.\n"
+                "File-backed pages:                       1100000.\nAnonymous pages:                          330000.\n"
+                "Pages stored in compressor:               90000.\nPages occupied by compressor:             40000.\n")
+        free = profiler.parse_vm_stat(text, total)
+        self.assertEqual(free, total - page * (330000 - 20000 + 150000 + 40000))
+        self.assertGreater(free / 2 ** 30, 16)                                         # the model fits again
+        self.assertEqual(profiler.parse_vm_stat(text), page * (40000 + 280000 + 10000 + 20000))   # no total: the least
+
     def test_gpu_rows(self):
         rows = profiler.parse_gpus("NVIDIA GeForce GTX 1650, 4096, 3950, 7.5, 610.88\n"
                                    "Old, [N/A], [N/A], [N/A], 1\nNVIDIA-SMI has failed\n")
