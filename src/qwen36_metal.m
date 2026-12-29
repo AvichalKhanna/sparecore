@@ -67,7 +67,8 @@ enum {
     K_EXPERT_DOWN_GQ_MM4, K_EXPERT_GATE_UP_GQ_IDS, K_EXPERT_GATE_UP_GQ_IDS32, K_EXPERT_DOWN_GQ_IDS,
     K_EXPERT_DOWN_GQ_IDS16, K_EXPERT_DOWN_GQ_IDS32, K_EXPERT_GATE_UP_GQ_IDS_R4, K_EXPERT_DOWN_GQ_IDS_R8, K_DOT_GQ_ROW32_R4,
     K_EXPERT_GATE_UP_GQ_IDST, K_EXPERT_DOWN_GQ_IDST, K_ADD_RMSNORM_WIDE, K_SHARED_GATE_SCALE, K_ROUTER_PICK,
-    K_DOT_KQ, K_EXPERT_GATE_UP_KQ, K_EXPERT_DOWN_KQ, K_ATTN_PREP, K_ATTN_PREP_HALF, K_DOT_F32_R4, K_COUNT
+    K_DOT_KQ, K_EXPERT_GATE_UP_KQ, K_EXPERT_DOWN_KQ, K_ATTN_PREP, K_ATTN_PREP_HALF, K_DOT_F32_R4,
+    K_DOT_KQ8, K_EXPERT_GATE_UP_KQ8, K_EXPERT_DOWN_KQ8, K_COUNT
 };
 static const char *const q36_kernel_names[K_COUNT] = {
     "q36_rmsnorm", "q36_rmsnorm_fast", "q36_dot_i8", "q36_gate", "q36_add",
@@ -99,7 +100,8 @@ static const char *const q36_kernel_names[K_COUNT] = {
     "q36_expert_gate_up_gq_ids_r4", "q36_expert_down_gq_ids_r8", "q36_dot_gq_row32_r4",
     "q36_expert_gate_up_gq_idst", "q36_expert_down_gq_idst", "q36_add_rmsnorm_wide", "q36_shared_gate_scale",
     "q36_router_pick", "q36_dot_kq", "q36_expert_gate_up_kq", "q36_expert_down_kq",
-    "q36_attn_prep", "q36_attn_prep_half", "q36_dot_f32_r4",
+    "q36_attn_prep", "q36_attn_prep_half", "q36_dot_f32_r4", "q36_dot_kq8", "q36_expert_gate_up_kq8",
+    "q36_expert_down_kq8",
 };
 
 static id<MTLDevice> g_device;
@@ -687,10 +689,20 @@ static int q36_kq_on(void) {
     return on && !g_exact;
 }
 
+/* QWEN36_KR=8: the kernels with 8 rows a SIMD group (q36_*_kq8) */
+static int q36_kr(void) {
+    static int kr = -1;
+    if (kr < 0) {
+        const char *v = getenv("QWEN36_KR");
+        kr = v && !strcmp(v, "8") ? 8 : 4;
+    }
+    return kr;
+}
+
 static int q36_kq_type(int t) { return t == 12 || t == 14 || t == 23; }   /* GGML Q4_K, Q6_K, IQ4_XS */
 
-static void q36_groups_kq(id<MTLComputeCommandEncoder> e, uint64_t outputs, uint64_t y) {
-    uint64_t groups = (outputs + 3) / 4;   /* Q36_KR rows a SIMD group, two a threadgroup */
+static void q36_groups_kq(id<MTLComputeCommandEncoder> e, uint64_t outputs, uint64_t y, int kr) {
+    uint64_t groups = (outputs + kr - 1) / kr;   /* kr rows a SIMD group, two a threadgroup */
     [e dispatchThreadgroups:MTLSizeMake((NSUInteger)((groups + 1) / 2), (NSUInteger)y, 1)
       threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
 }
@@ -1632,7 +1644,7 @@ int q36_dot_gq(q36_tensor *y, q36_tensor *x, q36_tensor *w, int type, float scal
         }
         int kq = rows == 1 && q36_kq_on() && q36_kq_type(type) && in % 256 == 0 &&
                  g_pipe[K_DOT_KQ].maxTotalThreadsPerThreadgroup >= 64;
-        int k = g_exact ? K_DOT_GQ_EXACT : kq ? K_DOT_KQ
+        int k = g_exact ? K_DOT_GQ_EXACT : kq ? (q36_kr() == 8 && g_pipe[K_DOT_KQ8].maxTotalThreadsPerThreadgroup >= 64 ? K_DOT_KQ8 : K_DOT_KQ)
                 : rows == 1 && a.lpr == 32 ? (one ? K_DOT_GQ_ROW32 : K_DOT_GQ_ROW32_R4)
                 : rows <= 8 ? K_DOT_GQ_VEC
                 : g_pipe[K_DOT_GQ_MM].maxTotalThreadsPerThreadgroup >= 128 ? K_DOT_GQ_MM : K_DOT_GQ_EXACT;
@@ -1644,8 +1656,8 @@ int q36_dot_gq(q36_tensor *y, q36_tensor *x, q36_tensor *w, int type, float scal
             [e setThreadgroupMemoryLength:32 * 32 * F4 atIndex:0];      /* the x tile */
             [e dispatchThreadgroups:MTLSizeMake((NSUInteger)(rows + 31) / 32, (NSUInteger)(out + 127) / 128, 1)
               threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-        } else if (k == K_DOT_KQ) {
-            q36_groups_kq(e, (uint64_t)out, 1);
+        } else if (k == K_DOT_KQ || k == K_DOT_KQ8) {
+            q36_groups_kq(e, (uint64_t)out, 1, k == K_DOT_KQ8 ? 8 : 4);
         } else if (k == K_DOT_GQ_ROW32_R4) {
             q36_groups(e, ((uint64_t)out + 3) / 4, 1);
         } else if (k == K_DOT_GQ_VEC || k == K_DOT_GQ_ROW32) {
@@ -1672,7 +1684,7 @@ int q36_dot_f32(q36_tensor *y, q36_tensor *x, q36_tensor *w, int rows, int in, i
         id<MTLComputeCommandEncoder> e = q36_encoder(r4 ? K_DOT_F32_R4 : K_DOT_F32);
         q36_bind(e, w, 0); q36_bind(e, x, 1); q36_bind(e, y, 2);
         [e setBytes:&a length:sizeof(a) atIndex:3];
-        if (r4) q36_groups_kq(e, (uint64_t)out, 1);
+        if (r4) q36_groups_kq(e, (uint64_t)out, 1, 4);
         else q36_groups(e, (uint64_t)rows * out, 1);
     }
     return 1;
@@ -1781,7 +1793,10 @@ static int q36_experts_gq_ids(int gate_up, q36_tensor *out, uint64_t out_bytes, 
         int kq = q36_kq_on() && q36_kq_type(t->gate) && q36_kq_type(t->up) && q36_kq_type(t->down) &&
                  hidden % 256 == 0 && inter % 256 == 0 &&
                  g_pipe[gate_up ? K_EXPERT_GATE_UP_KQ : K_EXPERT_DOWN_KQ].maxTotalThreadsPerThreadgroup >= 64;
-        int kernel = kq ? (gate_up ? K_EXPERT_GATE_UP_KQ : K_EXPERT_DOWN_KQ) : use_tt ? tt : !one ? (gate_up ? K_EXPERT_GATE_UP_GQ_IDS_R4 : K_EXPERT_DOWN_GQ_IDS_R8)
+        int kq8 = kq && q36_kr() == 8 &&
+                  g_pipe[gate_up ? K_EXPERT_GATE_UP_KQ8 : K_EXPERT_DOWN_KQ8].maxTotalThreadsPerThreadgroup >= 64;
+        int kernel = kq ? (gate_up ? (kq8 ? K_EXPERT_GATE_UP_KQ8 : K_EXPERT_GATE_UP_KQ)
+                                   : (kq8 ? K_EXPERT_DOWN_KQ8 : K_EXPERT_DOWN_KQ)) : use_tt ? tt : !one ? (gate_up ? K_EXPERT_GATE_UP_GQ_IDS_R4 : K_EXPERT_DOWN_GQ_IDS_R8)
                      : gate_up ? (lpr == 32 ? K_EXPERT_GATE_UP_GQ_IDS32 : K_EXPERT_GATE_UP_GQ_IDS)
                      : lpr == 32 ? K_EXPERT_DOWN_GQ_IDS32 : lpr == 16 ? K_EXPERT_DOWN_GQ_IDS16 : K_EXPERT_DOWN_GQ_IDS;
         id<MTLComputeCommandEncoder> e = q36_encoder(kernel);
@@ -1792,7 +1807,7 @@ static int q36_experts_gq_ids(int gate_up, q36_tensor *out, uint64_t out_bytes, 
         [e setBuffer:g_gq_table offset:0 atIndex:12];
         uint64_t width = gate_up ? (uint64_t)inter : (uint64_t)hidden, per = (32 / lpr) * nr;   /* outputs a group */
         if (kq) {
-            q36_groups_kq(e, width, (uint64_t)n);
+            q36_groups_kq(e, width, (uint64_t)n, kq8 ? 8 : 4);
         } else if (use_tt) {
             uint64_t groups = (width + per - 1) / per;   /* eight SIMD groups a threadgroup, one of these each */
             [e dispatchThreadgroups:MTLSizeMake((NSUInteger)((groups + 7) / 8), (NSUInteger)n, 1)

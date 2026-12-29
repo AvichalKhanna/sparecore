@@ -3647,10 +3647,11 @@ inline float q36_iq4xs_dot(device const uchar *blk, uint ib, uint il, thread con
 
 // A lane's parts of rows first .. first + KR - 1 (each at most last) of the matrix at w (rb bytes a row) with x
 // (nb blocks of 256): s[r] += part. t is Q4_K, Q6_K or IQ4_XS.
+template <uint KR>
 inline void q36_kq_rows(uint t, device const uchar *w, ulong rb, uint first, uint last, device const float *x, uint nb,
                         ushort lane, thread float *s, threadgroup const float *kv) {
-    device const uchar *rows[Q36_KR];
-    for (uint r = 0; r < Q36_KR; r++) rows[r] = w + ulong(min(first + r, last)) * rb;
+    device const uchar *rows[KR];
+    for (uint r = 0; r < KR; r++) rows[r] = w + ulong(min(first + r, last)) * rb;
     if (t == Q36_GQ_IQ4_XS) {
         uint ix = lane / 16, it = lane % 16, ib = it / 2, il = it % 2;
         for (uint bl = ix; bl < nb; bl += 2) {
@@ -3660,7 +3661,7 @@ inline void q36_kq_rows(uint t, device const uchar *w, ulong rb, uint first, uin
                 yl[i] = y4[i];
                 yl[i + 8] = y4[i + 16];
             }
-            for (uint r = 0; r < Q36_KR; r++) s[r] += q36_iq4xs_dot(rows[r] + 136 * ulong(bl), ib, il, yl, kv);
+            for (uint r = 0; r < KR; r++) s[r] += q36_iq4xs_dot(rows[r] + 136 * ulong(bl), ib, il, yl, kv);
         }
     } else if (t == Q36_GQ_Q4_K) {
         uint ix = lane / 8, it = lane % 8, iq = it / 4, ir = it % 4;
@@ -3678,7 +3679,7 @@ inline void q36_kq_rows(uint t, device const uchar *w, ulong rb, uint first, uin
                 yh[i + 8] = y4[i + 160];
                 sumy[3] += yh[i + 8];
             }
-            for (uint r = 0; r < Q36_KR; r++) s[r] += q36_q4k_dot(rows[r] + 144 * ulong(ib), iq, ir, yl, yh, sumy);
+            for (uint r = 0; r < KR; r++) s[r] += q36_q4k_dot(rows[r] + 144 * ulong(ib), iq, ir, yl, yh, sumy);
         }
     } else {
         uint ix = lane % 2, tid = lane / 2, ip = tid / 8, l0 = 4 * (tid % 8);
@@ -3691,7 +3692,7 @@ inline void q36_kq_rows(uint t, device const uchar *w, ulong rb, uint first, uin
                 yv[l + 8] = y[l + 64];
                 yv[l + 12] = y[l + 96];
             }
-            for (uint r = 0; r < Q36_KR; r++) s[r] += q36_q6k_dot(rows[r] + 210 * ulong(ib), ip, l0, yv);
+            for (uint r = 0; r < KR; r++) s[r] += q36_q6k_dot(rows[r] + 210 * ulong(ib), ip, l0, yv);
         }
     }
 }
@@ -3716,7 +3717,7 @@ kernel void q36_dot_kq(device const uchar *w [[buffer(0)]],
     uint o0 = (tg * nsg + sgi) * Q36_KR;
     if (o0 >= p.out) return;
     float s[Q36_KR] = {0, 0, 0, 0};
-    q36_kq_rows(p.type, w, p.row_bytes, o0, p.out - 1, x, p.in / 256, lane, s, kv);
+    q36_kq_rows<Q36_KR>(p.type, w, p.row_bytes, o0, p.out - 1, x, p.in / 256, lane, s, kv);
     for (uint r = 0; r < Q36_KR; r++) {
         float sum = simd_sum(s[r]);
         if (lane == 0 && o0 + r < p.out) y[o0 + r] = p.scale != 1.f ? sum * p.scale : sum;
@@ -3745,8 +3746,8 @@ kernel void q36_expert_gate_up_kq(device const float *x [[buffer(0)]], device co
     device const uchar *w = base + ulong(e) * r.stride;
     device const float *row = x + ulong(choice / p.K) * p.H;
     float g[Q36_KR] = {0, 0, 0, 0}, u[Q36_KR] = {0, 0, 0, 0};
-    q36_kq_rows(p.tg, w, p.rbg, i0, p.I - 1, row, p.H / 256, lane, g, kv);
-    q36_kq_rows(p.tu, w + p.up, p.rbu, i0, p.I - 1, row, p.H / 256, lane, u, kv);
+    q36_kq_rows<Q36_KR>(p.tg, w, p.rbg, i0, p.I - 1, row, p.H / 256, lane, g, kv);
+    q36_kq_rows<Q36_KR>(p.tu, w + p.up, p.rbu, i0, p.I - 1, row, p.H / 256, lane, u, kv);
     for (uint k = 0; k < Q36_KR; k++) {
         float gs = simd_sum(g[k]) * p.sg[0], us = simd_sum(u[k]) * p.su[0];
         if (lane == 0 && i0 + k < p.I) out[i0 + k] = gs / (1.f + exp(-gs)) * us;
@@ -3772,9 +3773,88 @@ kernel void q36_expert_down_kq(device const float *h [[buffer(0)]], device const
         return;
     }
     float s[Q36_KR] = {0, 0, 0, 0};
-    q36_kq_rows(p.td, base + ulong(e) * r.stride + p.down, p.rbd, o0, p.H - 1, h + ulong(choice) * p.I, p.I / 256,
+    q36_kq_rows<Q36_KR>(p.td, base + ulong(e) * r.stride + p.down, p.rbd, o0, p.H - 1, h + ulong(choice) * p.I, p.I / 256,
                 lane, s, kv);
     for (uint k = 0; k < Q36_KR; k++) {
+        float v = simd_sum(s[k]);
+        if (lane == 0 && o0 + k < p.H) out[o0 + k] = v * p.sd[0];
+    }
+}
+
+// The same with 8 rows a SIMD group (QWEN36_KR=8).
+// y[o] = scale * w[o] . x for one row of x, 8u outputs a SIMD group.
+kernel void q36_dot_kq8(device const uchar *w [[buffer(0)]],
+                       device const int *tab [[buffer(1)]],
+                       device const float *x [[buffer(2)]],
+                       device float *y [[buffer(3)]],
+                       constant q36_gq_args &p [[buffer(4)]],
+                       uint tg [[threadgroup_position_in_grid]],
+                       ushort lane [[thread_index_in_simdgroup]],
+                       ushort sgi [[simdgroup_index_in_threadgroup]], ushort nsg [[simdgroups_per_threadgroup]],
+                       ushort tid [[thread_index_in_threadgroup]]) {
+    Q36_KQ_TABLE;
+    uint o0 = (tg * nsg + sgi) * 8u;
+    if (o0 >= p.out) return;
+    float s[8u] = {0, 0, 0, 0, 0, 0, 0, 0};
+    q36_kq_rows<8>(p.type, w, p.row_bytes, o0, p.out - 1, x, p.in / 256, lane, s, kv);
+    for (uint r = 0; r < 8u; r++) {
+        float sum = simd_sum(s[r]);
+        if (lane == 0 && o0 + r < p.out) y[o0 + r] = p.scale != 1.f ? sum * p.scale : sum;
+    }
+}
+
+// q36_expert_gate_up_gq_ids and q36_expert_down_gq_ids with 8u rows a SIMD group (Q4_K and Q6_K experts).
+kernel void q36_expert_gate_up_kq8(device const float *x [[buffer(0)]], device const int *ids [[buffer(1)]],
+                                  device float *h [[buffer(2)]], constant q36_expert_gq_args &p [[buffer(3)]],
+                                  device const uchar *base [[buffer(4)]], constant q36_expert_ids_args &r [[buffer(5)]],
+                                  device const int *tab [[buffer(12)]], uint2 tg [[threadgroup_position_in_grid]],
+                                  ushort lane [[thread_index_in_simdgroup]],
+                                  ushort sgi [[simdgroup_index_in_threadgroup]],
+                                  ushort nsg [[simdgroups_per_threadgroup]],
+                                  ushort tid [[thread_index_in_threadgroup]]) {
+    Q36_KQ_TABLE;
+    if (tg.y >= p.n) return;
+    uint choice = p.first + tg.y, i0 = (tg.x * nsg + sgi) * 8u;
+    if (i0 >= p.I) return;
+    int e = ids[choice];
+    device float *out = h + ulong(choice) * p.I;
+    if (e < 0 || uint(e) >= r.E) {
+        if (lane < 8u && i0 + lane < p.I) out[i0 + lane] = 0.f;
+        return;
+    }
+    device const uchar *w = base + ulong(e) * r.stride;
+    device const float *row = x + ulong(choice / p.K) * p.H;
+    float g[8u] = {0, 0, 0, 0, 0, 0, 0, 0}, u[8u] = {0, 0, 0, 0, 0, 0, 0, 0};
+    q36_kq_rows<8>(p.tg, w, p.rbg, i0, p.I - 1, row, p.H / 256, lane, g, kv);
+    q36_kq_rows<8>(p.tu, w + p.up, p.rbu, i0, p.I - 1, row, p.H / 256, lane, u, kv);
+    for (uint k = 0; k < 8u; k++) {
+        float gs = simd_sum(g[k]) * p.sg[0], us = simd_sum(u[k]) * p.su[0];
+        if (lane == 0 && i0 + k < p.I) out[i0 + k] = gs / (1.f + exp(-gs)) * us;
+    }
+}
+
+kernel void q36_expert_down_kq8(device const float *h [[buffer(0)]], device const int *ids [[buffer(1)]],
+                               device float *y [[buffer(2)]], constant q36_expert_gq_args &p [[buffer(3)]],
+                               device const uchar *base [[buffer(4)]], constant q36_expert_ids_args &r [[buffer(5)]],
+                               device const int *tab [[buffer(12)]], uint2 tg [[threadgroup_position_in_grid]],
+                               ushort lane [[thread_index_in_simdgroup]],
+                               ushort sgi [[simdgroup_index_in_threadgroup]],
+                               ushort nsg [[simdgroups_per_threadgroup]],
+                               ushort tid [[thread_index_in_threadgroup]]) {
+    Q36_KQ_TABLE;
+    if (tg.y >= p.n) return;
+    uint choice = p.first + tg.y, o0 = (tg.x * nsg + sgi) * 8u;
+    if (o0 >= p.H) return;
+    int e = ids[choice];
+    device float *out = y + ulong(choice) * p.H;
+    if (e < 0 || uint(e) >= r.E) {
+        if (lane < 8u && o0 + lane < p.H) out[o0 + lane] = 0.f;
+        return;
+    }
+    float s[8u] = {0, 0, 0, 0, 0, 0, 0, 0};
+    q36_kq_rows<8>(p.td, base + ulong(e) * r.stride + p.down, p.rbd, o0, p.H - 1, h + ulong(choice) * p.I, p.I / 256,
+                lane, s, kv);
+    for (uint k = 0; k < 8u; k++) {
         float v = simd_sum(s[k]);
         if (lane == 0 && o0 + k < p.H) out[o0 + k] = v * p.sd[0];
     }

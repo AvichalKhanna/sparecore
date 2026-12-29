@@ -652,7 +652,8 @@ BENCH = (("default", {}),
          ("router 4 rows", {"QWEN36_ROUTER4": "1"}),
          ("attention steps merged", {"QWEN36_ATTN_FUSE": "1"}),
          ("router + attention", {"QWEN36_ROUTER4": "1", "QWEN36_ATTN_FUSE": "1"}),
-         ("router + attention + 2 groups", {"QWEN36_ROUTER4": "1", "QWEN36_ATTN_FUSE": "1", "QWEN36_SG": "2"}),
+         ("8 rows a group", {"QWEN36_KR": "8"}),
+         ("router + attention + 8 rows", {"QWEN36_ROUTER4": "1", "QWEN36_ATTN_FUSE": "1", "QWEN36_KR": "8"}),
          ("each kernel timed (slow)", {"QWEN36_PROFILE": "1"}))
 BENCH_PROMPT = "Write a long, detailed story about a lighthouse keeper and a storm. At least 600 words."
 
