@@ -124,6 +124,7 @@ test-metal-kernels: $(OBJ)/test_qwen36_kernels
 	$(OBJ)/test_qwen36_kernels
 	QWEN36_IDS_ROWS=4 QWEN36_DENSE_ROWS=4 $(OBJ)/test_qwen36_kernels
 	QWEN36_IDS_TABLES=1 $(OBJ)/test_qwen36_kernels
+	QWEN36_SG=4 $(OBJ)/test_qwen36_kernels
 $(OBJ)/test_qwen36_kernels: tests/test_qwen36_kernels.c $(OBJ)/qwen36_metal.o
 	$(CC) $(CFLAGS) -std=gnu2x $^ -o $@ $(LDLIBS)
 

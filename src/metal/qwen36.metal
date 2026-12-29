@@ -3180,8 +3180,9 @@ kernel void q36_dot_gq_vec(device const uchar *w [[buffer(0)]],
                            device float *y [[buffer(3)]],
                            constant q36_gq_args &p [[buffer(4)]],
                            uint tg [[threadgroup_position_in_grid]],
-                           ushort lane [[thread_index_in_simdgroup]]) {
-    q36_dot_gq_lanes<0>(w, tab, x, y, p, p.rows, tg, lane);
+                           ushort lane [[thread_index_in_simdgroup]],
+                           ushort sgi [[simdgroup_index_in_threadgroup]], ushort nsg [[simdgroups_per_threadgroup]]) {
+    q36_dot_gq_lanes<0>(w, tab, x, y, p, p.rows, tg * nsg + sgi, lane);
 }
 
 kernel void q36_dot_gq_row32(device const uchar *w [[buffer(0)]],
@@ -3190,8 +3191,10 @@ kernel void q36_dot_gq_row32(device const uchar *w [[buffer(0)]],
                              device float *y [[buffer(3)]],
                              constant q36_gq_args &p [[buffer(4)]],
                              uint tg [[threadgroup_position_in_grid]],
-                             ushort lane [[thread_index_in_simdgroup]]) {
-    q36_dot_gq_lanes<32>(w, tab, x, y, p, 1, tg, lane);
+                             ushort lane [[thread_index_in_simdgroup]],
+                             ushort sgi [[simdgroup_index_in_threadgroup]], ushort nsg [[simdgroups_per_threadgroup]]) {
+    // a threadgroup of nsg SIMD groups (QWEN36_SG), each one output as alone: the same bits for any nsg
+    q36_dot_gq_lanes<32>(w, tab, x, y, p, 1, tg * nsg + sgi, lane);
 }
 
 // q36_dot_gq_row32's products, 4 outputs a SIMD group: the four rows' reads go out together, and each row's sum is
@@ -3493,15 +3496,15 @@ struct q36_expert_ids_args { ulong stride; uint E; };
                      device float *out [[buffer(2)]], constant q36_expert_gq_args &p [[buffer(3)]], \
                      device const uchar *base [[buffer(4)]], constant q36_expert_ids_args &r [[buffer(5)]], \
                      device const int *tab [[buffer(12)]], uint2 tg [[threadgroup_position_in_grid]], \
-                     ushort lane [[thread_index_in_simdgroup]]) { \
+                     ushort lane [[thread_index_in_simdgroup]], ushort sgi [[simdgroup_index_in_threadgroup]], ushort nsg [[simdgroups_per_threadgroup]]) { \
         if (tg.y >= p.n) return; \
-        uint choice = p.first + tg.y; \
+        uint choice = p.first + tg.y, tx = tg.x * nsg + sgi; /* nsg SIMD groups a threadgroup (QWEN36_SG) */ \
         int e = ids[choice]; \
         if (e >= 0 && uint(e) < r.E) { \
-            body<LPR>(in, out, p, base + ulong(e) * r.stride, choice, 0, tab, tg.x, lane); \
+            body<LPR>(in, out, p, base + ulong(e) * r.stride, choice, 0, tab, tx, lane); \
             return; \
         } \
-        uint lpr = LPR ? LPR : p.lpr, sh = ctz(lpr), i = (tg.x << (5 - sh)) + (lane >> sh); \
+        uint lpr = LPR ? LPR : p.lpr, sh = ctz(lpr), i = (tx << (5 - sh)) + (lane >> sh); \
         if (!(lane & (lpr - 1)) && i < p.W) out[ulong(choice) * p.W + i] = 0.f; \
     }
 Q36_EXPERT_GQ_IDS(q36_expert_gate_up_gq_ids, q36_gate_up_gq_lanes, 0, x, h, I)

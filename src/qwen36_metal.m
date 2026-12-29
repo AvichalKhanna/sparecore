@@ -670,6 +670,22 @@ static void q36_groups(id<MTLComputeCommandEncoder> e, uint64_t x, uint64_t y) {
     [e dispatchThreadgroups:MTLSizeMake(x, y, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
 }
 
+/* q36_groups for the decode kernels whose SIMD groups each take their own outputs (the dense and expert rows):
+ * QWEN36_SG=2, 4 or 8 puts that many in a threadgroup, so a GPU core holds more of them at once; the outputs and
+ * their bits are the same. */
+static void q36_groups_sg(id<MTLComputeCommandEncoder> e, int kernel, uint64_t x, uint64_t y) {
+    static int sg = -1;
+    if (sg < 0) {
+        const char *v = getenv("QWEN36_SG");
+        int n = v ? atoi(v) : 1;
+        sg = n == 2 || n == 4 || n == 8 ? n : 1;
+    }
+    int n = sg;
+    while (n > 1 && g_pipe[kernel].maxTotalThreadsPerThreadgroup < (NSUInteger)(32 * n)) n /= 2;
+    [e dispatchThreadgroups:MTLSizeMake((NSUInteger)((x + n - 1) / n), (NSUInteger)y, 1)
+      threadsPerThreadgroup:MTLSizeMake((NSUInteger)(32 * n), 1, 1)];
+}
+
 static q36_state_args q36_state(const q36_shape *s) {
     return (q36_state_args){
         (uint32_t)s->rows, (uint32_t)s->hidden, (uint32_t)s->q_heads, (uint32_t)s->kv_heads,
@@ -1578,7 +1594,7 @@ int q36_dot_gq(q36_tensor *y, q36_tensor *x, q36_tensor *w, int type, float scal
         } else if (k == K_DOT_GQ_ROW32_R4) {
             q36_groups(e, ((uint64_t)out + 3) / 4, 1);
         } else if (k == K_DOT_GQ_VEC || k == K_DOT_GQ_ROW32) {
-            q36_groups(e, ((uint64_t)out + 32 / a.lpr - 1) / (32 / a.lpr), 1);
+            q36_groups_sg(e, k, ((uint64_t)out + 32 / a.lpr - 1) / (32 / a.lpr), 1);
         } else {
             q36_threads(e, (uint64_t)rows * out);
         }
@@ -1713,7 +1729,9 @@ static int q36_experts_gq_ids(int gate_up, q36_tensor *out, uint64_t out_bytes, 
             uint64_t groups = (width + per - 1) / per;   /* eight SIMD groups a threadgroup, one of these each */
             [e dispatchThreadgroups:MTLSizeMake((NSUInteger)((groups + 7) / 8), (NSUInteger)n, 1)
               threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-        } else
+        } else if (one)
+            q36_groups_sg(e, kernel, (width + per - 1) / per, (uint64_t)n);
+        else
             q36_groups(e, (width + per - 1) / per, (uint64_t)n);
     }
     return 1;

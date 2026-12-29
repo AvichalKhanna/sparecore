@@ -647,7 +647,9 @@ def cleanup(args):
 
 
 BENCH = (("default", {}),
-         ("steps not merged", {"QWEN36_FUSE": "0"}),
+         ("2 groups a threadgroup", {"QWEN36_SG": "2"}),
+         ("4 groups a threadgroup", {"QWEN36_SG": "4"}),
+         ("8 groups a threadgroup", {"QWEN36_SG": "8"}),
          ("cheaper unpacking", {"QWEN36_IDS_TABLES": "1"}),
          ("several rows: experts", {"QWEN36_IDS_ROWS": "4"}),
          ("several rows: dense", {"QWEN36_DENSE_ROWS": "4"}),
