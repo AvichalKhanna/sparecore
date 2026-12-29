@@ -66,7 +66,8 @@ enum {
     K_EXPERT_GATE_UP_GQ_VEC32, K_EXPERT_DOWN_GQ_VEC16, K_EXPERT_DOWN_GQ_VEC32, K_EXPERT_GATE_UP_GQ_MM4,
     K_EXPERT_DOWN_GQ_MM4, K_EXPERT_GATE_UP_GQ_IDS, K_EXPERT_GATE_UP_GQ_IDS32, K_EXPERT_DOWN_GQ_IDS,
     K_EXPERT_DOWN_GQ_IDS16, K_EXPERT_DOWN_GQ_IDS32, K_EXPERT_GATE_UP_GQ_IDS_R4, K_EXPERT_DOWN_GQ_IDS_R8, K_DOT_GQ_ROW32_R4,
-    K_EXPERT_GATE_UP_GQ_IDST, K_EXPERT_DOWN_GQ_IDST, K_ADD_RMSNORM_WIDE, K_SHARED_GATE_SCALE, K_ROUTER_PICK, K_COUNT
+    K_EXPERT_GATE_UP_GQ_IDST, K_EXPERT_DOWN_GQ_IDST, K_ADD_RMSNORM_WIDE, K_SHARED_GATE_SCALE, K_ROUTER_PICK,
+    K_DOT_KQ, K_EXPERT_GATE_UP_KQ, K_EXPERT_DOWN_KQ, K_COUNT
 };
 static const char *const q36_kernel_names[K_COUNT] = {
     "q36_rmsnorm", "q36_rmsnorm_fast", "q36_dot_i8", "q36_gate", "q36_add",
@@ -97,7 +98,7 @@ static const char *const q36_kernel_names[K_COUNT] = {
     "q36_expert_gate_up_gq_ids32", "q36_expert_down_gq_ids", "q36_expert_down_gq_ids16", "q36_expert_down_gq_ids32",
     "q36_expert_gate_up_gq_ids_r4", "q36_expert_down_gq_ids_r8", "q36_dot_gq_row32_r4",
     "q36_expert_gate_up_gq_idst", "q36_expert_down_gq_idst", "q36_add_rmsnorm_wide", "q36_shared_gate_scale",
-    "q36_router_pick",
+    "q36_router_pick", "q36_dot_kq", "q36_expert_gate_up_kq", "q36_expert_down_kq",
 };
 
 static id<MTLDevice> g_device;
@@ -673,6 +674,25 @@ static void q36_groups(id<MTLComputeCommandEncoder> e, uint64_t x, uint64_t y) {
 /* q36_groups for the decode kernels whose SIMD groups each take their own outputs (the dense and expert rows):
  * QWEN36_SG=2, 4 or 8 puts that many in a threadgroup, so a GPU core holds more of them at once; the outputs and
  * their bits are the same. */
+/* QWEN36_KQ=1: decode's Q4_K and Q6_K matrices through q36_dot_kq and q36_expert_*_kq, x in registers for 4 rows,
+ * two SIMD groups a threadgroup (llama.cpp's layout). */
+static int q36_kq_on(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *v = getenv("QWEN36_KQ");
+        on = v && !strcmp(v, "1");
+    }
+    return on && !g_exact;
+}
+
+static int q36_kq_type(int t) { return t == 12 || t == 14; }   /* GGML Q4_K, Q6_K */
+
+static void q36_groups_kq(id<MTLComputeCommandEncoder> e, uint64_t outputs, uint64_t y) {
+    uint64_t groups = (outputs + 3) / 4;   /* Q36_KR rows a SIMD group, two a threadgroup */
+    [e dispatchThreadgroups:MTLSizeMake((NSUInteger)((groups + 1) / 2), (NSUInteger)y, 1)
+      threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+}
+
 static void q36_groups_sg(id<MTLComputeCommandEncoder> e, int kernel, uint64_t x, uint64_t y) {
     static int sg = -1;
     if (sg < 0) {
@@ -1580,7 +1600,10 @@ int q36_dot_gq(q36_tensor *y, q36_tensor *x, q36_tensor *w, int type, float scal
             const char *v = getenv("QWEN36_DENSE_ROWS");
             one = !(v && !strcmp(v, "4"));
         }
-        int k = g_exact ? K_DOT_GQ_EXACT : rows == 1 && a.lpr == 32 ? (one ? K_DOT_GQ_ROW32 : K_DOT_GQ_ROW32_R4)
+        int kq = rows == 1 && q36_kq_on() && q36_kq_type(type) && in % 256 == 0 &&
+                 g_pipe[K_DOT_KQ].maxTotalThreadsPerThreadgroup >= 64;
+        int k = g_exact ? K_DOT_GQ_EXACT : kq ? K_DOT_KQ
+                : rows == 1 && a.lpr == 32 ? (one ? K_DOT_GQ_ROW32 : K_DOT_GQ_ROW32_R4)
                 : rows <= 8 ? K_DOT_GQ_VEC
                 : g_pipe[K_DOT_GQ_MM].maxTotalThreadsPerThreadgroup >= 128 ? K_DOT_GQ_MM : K_DOT_GQ_EXACT;
         id<MTLComputeCommandEncoder> e = q36_encoder(k);
@@ -1591,6 +1614,8 @@ int q36_dot_gq(q36_tensor *y, q36_tensor *x, q36_tensor *w, int type, float scal
             [e setThreadgroupMemoryLength:32 * 32 * F4 atIndex:0];      /* the x tile */
             [e dispatchThreadgroups:MTLSizeMake((NSUInteger)(rows + 31) / 32, (NSUInteger)(out + 127) / 128, 1)
               threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        } else if (k == K_DOT_KQ) {
+            q36_groups_kq(e, (uint64_t)out, 1);
         } else if (k == K_DOT_GQ_ROW32_R4) {
             q36_groups(e, ((uint64_t)out + 3) / 4, 1);
         } else if (k == K_DOT_GQ_VEC || k == K_DOT_GQ_ROW32) {
@@ -1715,7 +1740,10 @@ static int q36_experts_gq_ids(int gate_up, q36_tensor *out, uint64_t out_bytes, 
         uint32_t nr = one ? 1 : gate_up ? 4 : 8;
         int tt = gate_up ? K_EXPERT_GATE_UP_GQ_IDST : K_EXPERT_DOWN_GQ_IDST;
         int use_tt = one && tables && g_pipe[tt].maxTotalThreadsPerThreadgroup >= 256;
-        int kernel = use_tt ? tt : !one ? (gate_up ? K_EXPERT_GATE_UP_GQ_IDS_R4 : K_EXPERT_DOWN_GQ_IDS_R8)
+        int kq = q36_kq_on() && q36_kq_type(t->gate) && q36_kq_type(t->up) && q36_kq_type(t->down) &&
+                 hidden % 256 == 0 && inter % 256 == 0 &&
+                 g_pipe[gate_up ? K_EXPERT_GATE_UP_KQ : K_EXPERT_DOWN_KQ].maxTotalThreadsPerThreadgroup >= 64;
+        int kernel = kq ? (gate_up ? K_EXPERT_GATE_UP_KQ : K_EXPERT_DOWN_KQ) : use_tt ? tt : !one ? (gate_up ? K_EXPERT_GATE_UP_GQ_IDS_R4 : K_EXPERT_DOWN_GQ_IDS_R8)
                      : gate_up ? (lpr == 32 ? K_EXPERT_GATE_UP_GQ_IDS32 : K_EXPERT_GATE_UP_GQ_IDS)
                      : lpr == 32 ? K_EXPERT_DOWN_GQ_IDS32 : lpr == 16 ? K_EXPERT_DOWN_GQ_IDS16 : K_EXPERT_DOWN_GQ_IDS;
         id<MTLComputeCommandEncoder> e = q36_encoder(kernel);
@@ -1725,7 +1753,9 @@ static int q36_experts_gq_ids(int gate_up, q36_tensor *out, uint64_t out_bytes, 
         [e setBytes:&r length:sizeof(r) atIndex:5];
         [e setBuffer:g_gq_table offset:0 atIndex:12];
         uint64_t width = gate_up ? (uint64_t)inter : (uint64_t)hidden, per = (32 / lpr) * nr;   /* outputs a group */
-        if (use_tt) {
+        if (kq) {
+            q36_groups_kq(e, width, (uint64_t)n);
+        } else if (use_tt) {
             uint64_t groups = (width + per - 1) / per;   /* eight SIMD groups a threadgroup, one of these each */
             [e dispatchThreadgroups:MTLSizeMake((NSUInteger)((groups + 7) / 8), (NSUInteger)n, 1)
               threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];

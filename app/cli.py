@@ -647,12 +647,8 @@ def cleanup(args):
 
 
 BENCH = (("default", {}),
-         ("2 groups a threadgroup", {"QWEN36_SG": "2"}),
-         ("4 groups a threadgroup", {"QWEN36_SG": "4"}),
-         ("8 groups a threadgroup", {"QWEN36_SG": "8"}),
-         ("cheaper unpacking", {"QWEN36_IDS_TABLES": "1"}),
-         ("several rows: experts", {"QWEN36_IDS_ROWS": "4"}),
-         ("several rows: dense", {"QWEN36_DENSE_ROWS": "4"}),
+         ("x kept for 4 rows (llama.cpp's way)", {"QWEN36_KQ": "1"}),
+         ("x kept + 2 groups", {"QWEN36_KQ": "1", "QWEN36_SG": "2"}),
          ("each kernel timed (slow)", {"QWEN36_PROFILE": "1"}))
 BENCH_PROMPT = "Write a long, detailed story about a lighthouse keeper and a storm. At least 600 words."
 
@@ -723,7 +719,7 @@ def bench(args):
             say(f"  {label}: " + (f"{speed:.1f} words (tokens) a second" if speed else "no speed line in the log"))
     say("\nResults (the engine's own measure while writing):")
     for label, speed in results:
-        say(f"  {label:28} " + (f"{speed:6.1f} tok/s" if speed else "     -"))
+        say(f"  {label:36} " + (f"{speed:6.1f} tok/s" if speed else "     -"))
     say(f"The last run's log: {log}")
 
 

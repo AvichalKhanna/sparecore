@@ -2217,6 +2217,8 @@ int main(void) {
     test_gq_dot(GQ_Q8_0, 3, 512, 2048, 1.f);     /* the shared expert's down */
     test_gq_dot(GQ_Q8_0, 64, 2048, 4096, 1.f);   /* a prompt batch */
     test_gq_dot(GQ_Q6_K, 1, 2048, 2000, 1.f);    /* the head (2048 -> the vocabulary), in small */
+    test_gq_dot(GQ_Q4_K, 1, 768, 2001, 1.f);     /* three blocks, outputs past a group of 4 (q36_dot_kq) */
+    test_gq_dot(GQ_Q6_K, 1, 4096, 2050, 0.5f);
     test_gq_dot(GQ_Q6_K, 33, 2048, 2000, 1.f);
     test_gq_rows_bits(GQ_Q8_0, 8, 2048, 512);
     test_gq_rows_bits(GQ_Q6_K, 2, 2048, 64);
@@ -2242,6 +2244,8 @@ int main(void) {
     test_gq_experts(2048, 512, 8, 40, 1, GQ_Q4_K, GQ_Q4_K, GQ_Q6_K, 1);   /* the 35B's last layers, decode: 32 lanes */
     test_gq_experts(2048, 512, 8, 40, 1, GQ_IQ2_XS, GQ_IQ2_XS, GQ_IQ3_XXS, 0);   /* UD-Q2_K_XL's layers, decode */
     test_gq_experts(2048, 768, 8, 24, 1, GQ_IQ4_XS, GQ_IQ4_XS, GQ_IQ4_XS, 0);   /* Qwen3-Coder-30B's, decode */
+    test_gq_experts(2048, 768, 8, 24, 1, GQ_Q4_K, GQ_Q4_K, GQ_Q6_K, 0);   /* Qwen3-30B-A3B Q4_K_M's, decode */
+    test_gq_experts(2048, 768, 8, 24, 1, GQ_Q6_K, GQ_Q6_K, GQ_Q4_K, 0);
     test_gq_experts(256, 256, 4, 6, 3, GQ_IQ4_XS, GQ_Q8_0, GQ_IQ4_XS, 0);       /* three rows (a verify) */
     test_gq_experts(2048, 512, 8, 8, 40, GQ_IQ2_XS, GQ_IQ2_XS, GQ_IQ3_XXS, 0);   /* and a prompt batch */
     test_gq_experts(256, 256, 4, 4, 44, GQ_Q2_K, GQ_IQ3_S, GQ_Q3_K, 1);
