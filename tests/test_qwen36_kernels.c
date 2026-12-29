@@ -2219,6 +2219,7 @@ int main(void) {
     test_gq_dot(GQ_Q6_K, 1, 2048, 2000, 1.f);    /* the head (2048 -> the vocabulary), in small */
     test_gq_dot(GQ_Q4_K, 1, 768, 2001, 1.f);     /* three blocks, outputs past a group of 4 (q36_dot_kq) */
     test_gq_dot(GQ_Q6_K, 1, 4096, 2050, 0.5f);
+    test_gq_dot(GQ_IQ4_XS, 1, 768, 2001, 1.f);
     test_gq_dot(GQ_Q6_K, 33, 2048, 2000, 1.f);
     test_gq_rows_bits(GQ_Q8_0, 8, 2048, 512);
     test_gq_rows_bits(GQ_Q6_K, 2, 2048, 64);

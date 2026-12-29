@@ -685,7 +685,7 @@ static int q36_kq_on(void) {
     return on && !g_exact;
 }
 
-static int q36_kq_type(int t) { return t == 12 || t == 14; }   /* GGML Q4_K, Q6_K */
+static int q36_kq_type(int t) { return t == 12 || t == 14 || t == 23; }   /* GGML Q4_K, Q6_K, IQ4_XS */
 
 static void q36_groups_kq(id<MTLComputeCommandEncoder> e, uint64_t outputs, uint64_t y) {
     uint64_t groups = (outputs + 3) / 4;   /* Q36_KR rows a SIMD group, two a threadgroup */
