@@ -8,6 +8,7 @@
   sparecore status             memory, GPU and disk now, and the programs using the most RAM
   sparecore remove NAME        delete a downloaded model
   sparecore models [FOLDER]    show or change the folder models are kept in
+  sparecore update             install the newest version over this one (models and settings stay)
 """
 import argparse
 import json
@@ -248,16 +249,48 @@ def read_facts(path):
     return planner.facts_of(SimpleNamespace(metadata=meta, tensors=tensors))
 
 
+PACKED_LAYOUT = "expert-packed-v1"   # gguf_import.py's copy, arranged for fast reading
+
+
+def layout_of(path):
+    from gguf_reader import GGUFError, GGUFReader
+    try:
+        with GGUFReader(str(path)) as reader:
+            return reader.metadata.get("colibri.layout")
+    except (GGUFError, OSError):
+        return None
+
+
+def prepared_already(path, size):
+    """The model folder already made from this file, if there is one: the file is itself the prepared copy in one of
+    our folders, or the same file (its name and size) was prepared before, from wherever it lay then. A folder that
+    links to the file reads it where it was, so a moved file is linked again (seconds, nothing copied)."""
+    if (path.parent / MARK).is_file() and (path.parent / "gguf.json").is_file():
+        return path.parent
+    for info in installed().values():
+        source = info.get("source")
+        if not source or info.get("source_size") != size or Path(source).name != path.name:
+            continue
+        if info.get("mode") == "link" and source != str(path):
+            continue
+        return info["folder"]
+    return None
+
+
 def add_file(path, yes, link=False):
-    """A GGUF of the user's own: a prepared copy of it, never a change to the file."""
+    """A GGUF of the user's own: a prepared copy of it, never a change to the file. Prepared once: the same file, or
+    the copy made of it, is run from the folder made the first time."""
     parts = parts_of(path)
     path, size = parts[0], total_size(path)
+    done = prepared_already(path, size)
+    if done:
+        return done
     split = SPLIT.fullmatch(path.name)
     stem = split[1] if split else path.stem
     name = re.sub(r"[^a-z0-9._-]+", "-", stem.lower()).strip("-.") or "model"
-    have = installed().get(name)
-    if have and have.get("source") == str(path) and have.get("source_size") == size:
-        return have["folder"]
+    if not link and layout_of(path) == PACKED_LAYOUT:
+        say("This file was already arranged for fast reading by SpareCore, so it runs where it is, with no new copy.")
+        link = True
     facts = read_facts(path)
     if facts["arch"] not in planner.ENGINE_ARCHES:
         raise Stop(f"This engine does not run the '{facts['arch']}' model family. It runs: "
@@ -586,6 +619,87 @@ def choose(args):
         run(args)
 
 
+# ------------------------------------------------------------------ updates
+REPO = "AvichalKhanna/sparecore"
+SOURCE_MARK = ".sparecore-install"   # install.sh writes it: the branch this folder was built from
+
+
+def install_kind():
+    """'windows' for the release zip, 'source' for a folder install.sh built, None for a checkout of the code."""
+    if (ROOT / "python").is_dir() and os.name == "nt":
+        return "windows"
+    if (ROOT / SOURCE_MARK).is_file():
+        return "source"
+    return None
+
+
+def version_key(text):
+    numbers = re.findall(r"\d+", text or "")
+    return tuple(int(n) for n in numbers[:3]) if numbers else None
+
+
+def newest_version(timeout=5):
+    """The newest version for this kind of install: the latest release for Windows, the branch's VERSION else."""
+    import urllib.request
+    kind = install_kind()
+    if kind == "windows":
+        url, key = f"https://api.github.com/repos/{REPO}/releases/latest", "tag_name"
+    elif kind == "source":
+        branch = (ROOT / SOURCE_MARK).read_text(encoding="utf-8").strip() or "main"
+        url, key = f"https://raw.githubusercontent.com/{REPO}/{branch}/VERSION", None
+    else:
+        return None
+    request = urllib.request.Request(url, headers={"User-Agent": "sparecore-update-check"})
+    with urllib.request.urlopen(request, timeout=timeout) as answer:
+        body = answer.read(4096).decode("utf-8", "replace")
+    return (json.loads(body).get(key) if key else body).strip().lstrip("v")
+
+
+def update_notice():
+    """One line when a newer version is out, from the last check; a new check at most once a day, in the background,
+    so starting never waits for the network. SPARECORE_NO_UPDATE_CHECK=1 turns it off."""
+    if os.environ.get("SPARECORE_NO_UPDATE_CHECK") or not install_kind():
+        return
+    path = home() / "update.json"
+    seen = read_json(path, {}) or {}
+    newer, mine = version_key(seen.get("newest")), version_key(version())
+    if newer and mine and newer > mine:
+        say(f"SpareCore engine {seen['newest']} is out (this is {version()}). To get it: sparecore update")
+    if time.time() - seen.get("checked", 0) < 86400:
+        return
+
+    def check():
+        try:
+            write_json(path, {"checked": time.time(), "newest": newest_version()})
+        except Exception:   # offline, or GitHub busy: the next start tries again
+            pass
+    threading.Thread(target=check, daemon=True).start()
+
+
+def update(args):
+    """Runs the installer again: it puts the newest version in place of this one only once it works."""
+    kind = install_kind()
+    if not kind:
+        raise Stop(f"{ROOT} is a copy of the source code, not an installed SpareCore: update it with git pull, "
+                   "then build it again.")
+    say(f"This is SpareCore engine {version()}.")
+    if kind == "windows":
+        # the installer cannot replace the folder while this program runs from it: it starts in its own window
+        # and waits for this one to end
+        command = (f"Start-Sleep 2; irm https://raw.githubusercontent.com/{REPO}/main/install.ps1 | iex; "
+                   "Read-Host 'Press Enter to close'")
+        subprocess.Popen(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", command],
+                         creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0))
+        say("The update continues in a new window.")
+        return
+    branch = (ROOT / SOURCE_MARK).read_text(encoding="utf-8").strip() or "main"
+    env = {**os.environ, "SPARECORE_DIR": str(ROOT), "SPARECORE_BRANCH": branch}
+    url = f"https://raw.githubusercontent.com/{REPO}/{branch}/install.sh"
+    code = subprocess.call(["sh", "-c", f"curl -fsSL '{url}' | sh"], env=env)
+    if code:
+        raise Stop("The update did not finish; the version you had still works.")
+
+
 def parser():
     ap = argparse.ArgumentParser(prog="sparecore", description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -621,6 +735,7 @@ def parser():
     p = sub.add_parser("models", help="show or change the models folder")
     p.add_argument("folder", nargs="?")
     p.set_defaults(call=models_folder)
+    sub.add_parser("update", help="install the newest version over this one").set_defaults(call=update)
     return ap
 
 
@@ -633,6 +748,8 @@ def main(argv=None):
         parser().error(f"unknown option {rest[0]}")
     args.rest = rest   # openai_server.py's own options (--api-key, --model-id, ...)
     try:
+        if args.call in (run, chat_command, choose):
+            update_notice()
         args.call(args)
     except (Stop, hf_download.DownloadError) as stop:
         say(str(stop))

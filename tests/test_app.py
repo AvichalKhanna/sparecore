@@ -6,6 +6,7 @@ import io
 import json
 import os
 import re
+import shutil
 import socket
 import struct
 import subprocess
@@ -15,6 +16,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parent.parent
 for folder in ("app", "server", "server/tools"):
@@ -473,6 +475,51 @@ class SplitModel(unittest.TestCase):
         with self.assertRaisesRegex(cli.Stop, "one of 3 parts"):
             cli.add_file(lone, yes=True)
 
+    def fake_prepare(self):
+        made = []
+
+        def prepare(source, folder, facts, extra, link=False):
+            made.append((source, link))
+            folder.mkdir(parents=True, exist_ok=True)
+            cli.write_json(folder / "gguf.json", {"gguf": str(source), "size": cli.total_size(source)})
+            cli.write_json(folder / cli.MARK, {"facts": facts, "mode": "link" if link else "copy", **extra})
+        real, cli.prepare = cli.prepare, prepare
+        self.addCleanup(setattr, cli, "prepare", real)
+        return made
+
+    def test_prepared_once(self):
+        """The same file moved elsewhere, or the prepared copy itself, is not prepared again; a linked file that moved
+        is linked again (no copy)."""
+        made = self.fake_prepare()
+        first = cli.add_file(self.whole, yes=True)
+        moved = self.folder / "elsewhere"
+        moved.mkdir()
+        again = self.whole.rename(moved / self.whole.name)
+        self.assertEqual(cli.add_file(again, yes=True), first)
+        packed = first / "model.colibri.gguf"
+        shutil.copy(again, packed)
+        self.assertEqual(cli.add_file(packed, yes=True), first)   # the copy in our folder
+        self.assertEqual(len(made), 1)
+        made.clear()
+        other = self.folder / "Linked.gguf"
+        shutil.copy(again, other)
+        linked = cli.add_file(other, yes=True, link=True)
+        self.assertEqual(cli.add_file(other, yes=True, link=True), linked)   # in place: nothing to do
+        moved_link = other.rename(moved / other.name)
+        self.assertEqual(cli.add_file(moved_link, yes=True, link=True), linked)
+        self.assertEqual([link for _, link in made], [True, True])           # linked again where it is now
+        self.assertEqual(cli.model_file(linked), moved_link)
+
+    def test_packed_file_runs_in_place(self):
+        made = self.fake_prepare()
+        packed = self.folder / "copied.gguf"
+        write_gguf(packed, {**self.META, "colibri.layout": cli.PACKED_LAYOUT},
+                   {"token_embd.weight": ((8, 16), os.urandom(512)),
+                    **{f"blk.{l}.ffn_{k}_exps.weight": ((8, 8, 4), os.urandom(1024)) for l in range(2)
+                       for k in ("gate", "up", "down")}})
+        cli.add_file(packed, yes=True)
+        self.assertEqual(made, [(packed, True)])
+
     def test_impossible_numbers(self):
         for name in ("X-00000-of-00000.gguf", "X-00004-of-00003.gguf"):
             with self.assertRaises(cli.Stop):
@@ -545,6 +592,37 @@ class Cli(unittest.TestCase):
         bad = Path(self.tmp.name) / "bad.gguf"
         bad.write_bytes(b"hello")
         self.assertEqual(cli.main(["run", str(bad)]), 1)
+
+
+class Updates(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        os.environ["SPARECORE_ENGINE_HOME"] = self.tmp.name
+        self.addCleanup(os.environ.pop, "SPARECORE_ENGINE_HOME")
+        self.addCleanup(self.tmp.cleanup)
+
+    def test_version_order(self):
+        self.assertGreater(cli.version_key("v0.1.10"), cli.version_key("0.1.9"))
+        self.assertEqual(cli.version_key("0.2.0\n"), (0, 2, 0))
+        self.assertIsNone(cli.version_key("development"))
+
+    def test_notice_from_the_last_check(self):
+        cli.write_json(Path(self.tmp.name) / "update.json", {"checked": time.time(), "newest": "99.0.0"})
+        said, real = [], (cli.say, cli.install_kind)
+        cli.say, cli.install_kind = said.append, lambda: "source"
+        try:
+            cli.update_notice()
+        finally:
+            cli.say, cli.install_kind = real
+        self.assertTrue(said and "99.0.0 is out" in said[0] and "sparecore update" in said[0], said)
+
+    def test_a_checkout_is_not_updated(self):
+        real, cli.install_kind = cli.install_kind, lambda: None
+        try:
+            with self.assertRaisesRegex(cli.Stop, "git pull"):
+                cli.update(SimpleNamespace())
+        finally:
+            cli.install_kind = real
 
 
 if __name__ == "__main__":

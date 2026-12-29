@@ -141,6 +141,7 @@ Then run this installer again."
         # shellcheck disable=SC2086
         make -C "$new" PYTHON="$py" $flags $checks || stop "the engine got wrong answers on this computer. Please send us the lines above."
     fi
+    printf '%s\n' "$branch" >"$new/.sparecore-install"   # sparecore update and its version check read it
     version=$("$py" "$new/app/cli.py" --version) || stop "the program does not start on this computer."
 
     if [ -e "$dir" ]; then mv "$dir" "$old"; fi
