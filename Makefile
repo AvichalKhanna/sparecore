@@ -98,7 +98,7 @@ $(OBJ)/%.cu.o: src/%.cu $(OBJ)/config
 
 # list.txt: NAME SOURCE [-DFLAG], since one source can give a shader in two forms
 $(OUT)/shaders/%.spv: src/shaders/list.txt $(wildcard src/shaders/*.comp src/shaders/*.glsl src/shaders/*.h)
-	@set -- $$(grep '^$* ' src/shaders/list.txt); $(GLSLC) --target-env=vulkan1.2 $$3 src/shaders/$$2.comp -o $@ && echo "    $*.spv"
+	@set -- $$(grep '^$* ' src/shaders/list.txt | tr -d '\r'); $(GLSLC) --target-env=vulkan1.2 $$3 src/shaders/$$2.comp -o $@ && echo "    $*.spv"
 
 PYTHON ?= python3
 test: test-aio test-metal-decoders
