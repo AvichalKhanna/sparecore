@@ -185,19 +185,26 @@ def all_gpus(backends):
 
 def processes():
     """[{'pid', 'name', 'ram', 'session', 'parent'}]: every process and the RAM only it holds (Task Manager's number).
-    One system call, so protected processes are in it too. [] where Windows does not answer."""
+    One system call, so protected processes are in it too. [] where Windows does not answer. On macOS and Linux also
+    'path' (the program's file, '' when it may not be read) and 'uid' (its user)."""
     if MAC:
-        rows = [line.split(None, 3) for line in _answer("ps", "-axo", "pid=,ppid=,rss=,comm=").splitlines()]
-        return [{"pid": int(r[0]), "name": os.path.basename(r[3]), "ram": int(r[2]) * 1024, "session": 0, "parent": int(r[1])}
-                for r in rows if len(r) == 4]
+        rows = [line.split(None, 4) for line in _answer("ps", "-axo", "pid=,ppid=,rss=,uid=,comm=").splitlines()]
+        return [{"pid": int(r[0]), "name": os.path.basename(r[4]), "ram": int(r[2]) * 1024, "session": 0,
+                 "parent": int(r[1]), "uid": int(r[3]), "path": r[4] if r[4].startswith("/") else ""}
+                for r in rows if len(r) == 5 and r[3].isdigit()]
     if not WINDOWS:
         found = []
         for entry in Path("/proc").glob("[0-9]*"):
             status = dict(re.findall(r"^(\w+):\s*(.*)$", _read(entry / "status"), re.M))
             if "Name" in status:   # it can end while we look; a kernel thread has no memory lines
                 kb = status.get("RssAnon", "0 kB").split()[0]
+                try:
+                    path = os.readlink(entry / "exe")
+                except OSError:
+                    path = ""   # another user's, or a kernel thread
                 found.append({"pid": int(entry.name), "name": status["Name"], "ram": int(kb) * 1024, "session": 0,
-                              "parent": int(status.get("PPid", 0))})
+                              "parent": int(status.get("PPid", 0)), "uid": int((status.get("Uid") or "-1").split()[0]),
+                              "path": path})
         return found
     query = ctypes.WinDLL("ntdll").NtQuerySystemInformation
     query.argtypes = [ctypes.c_ulong, ctypes.c_void_p, ctypes.c_ulong, ctypes.POINTER(ctypes.c_ulong)]

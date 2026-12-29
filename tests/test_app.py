@@ -694,5 +694,39 @@ class MetalFallback(unittest.TestCase):
         self.assertEqual(talked, [""])   # on the processor now: no GPU hint after a failed reply
 
 
+class Cleanup(unittest.TestCase):
+    """macOS and Linux: what sparecore cleanup may offer, and closing one program."""
+    GB = 1_000_000_000
+
+    def test_what_is_offered(self):
+        me, uid = 50, 501
+        procs = [
+            {"pid": 1, "parent": 0, "uid": 0, "name": "launchd", "path": "/sbin/launchd", "ram": 9 * self.GB},
+            {"pid": 10, "parent": 1, "uid": uid, "name": "Terminal", "path": "/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal", "ram": self.GB},
+            {"pid": 11, "parent": 10, "uid": uid, "name": "zsh", "path": "/bin/zsh", "ram": self.GB},
+            {"pid": me, "parent": 11, "uid": uid, "name": "python3", "path": "/opt/homebrew/bin/python3", "ram": self.GB},
+            {"pid": 20, "parent": 1, "uid": uid, "name": "Google Chrome", "path": "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", "ram": self.GB},
+            {"pid": 21, "parent": 20, "uid": uid, "name": "Google Chrome Helper", "path": "/Applications/Google Chrome.app/Contents/Frameworks/x/Helpers/Google Chrome Helper.app/Contents/MacOS/Google Chrome Helper", "ram": 2 * self.GB},
+            {"pid": 30, "parent": 1, "uid": uid, "name": "WindowServer", "path": "/System/Library/PrivateFrameworks/SkyLight.framework/Resources/WindowServer", "ram": 3 * self.GB},
+            {"pid": 40, "parent": 1, "uid": uid, "name": "llama-server", "path": "/Users/a/llama.cpp/build/bin/llama-server", "ram": 5 * self.GB},
+            {"pid": 41, "parent": 1, "uid": 502, "name": "other", "path": "/Users/b/other", "ram": 5 * self.GB},
+            {"pid": 42, "parent": 1, "uid": uid, "name": "tiny", "path": "/Users/a/tiny", "ram": 1000},
+        ]
+        found = programs.closable_posix(procs, me, uid)
+        self.assertEqual([(g["name"], round(g["ram"] / self.GB)) for g in found], [("llama-server", 5), ("Google Chrome", 3)])
+        self.assertTrue(found[1]["app"])   # quit as Cmd+Q does
+
+    @unittest.skipIf(os.name == "nt", "macOS and Linux")
+    def test_close_asks_politely(self):
+        kid = subprocess.Popen(["sleep", "60"])
+        path = os.path.realpath(shutil.which("sleep"))
+        try:
+            self.assertTrue(programs.close({"name": "sleep", "path": path if sys.platform != "darwin" else "", "pids": [kid.pid]}))
+        finally:
+            if kid.poll() is None:
+                kid.kill()
+            kid.wait()
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -9,6 +9,7 @@
   sparecore remove NAME        delete a downloaded model
   sparecore models [FOLDER]    show or change the folder models are kept in
   sparecore update             install the newest version over this one (models and settings stay)
+  sparecore cleanup            close programs that use a lot of RAM: you pick which, nothing closes without asking
 """
 import argparse
 import json
@@ -617,6 +618,27 @@ def show_status(args):
         time.sleep(args.interval)
 
 
+def cleanup(args):
+    """The programs using the most RAM that may be closed, and the ones the user picks closed. Nothing else."""
+    memory = profiler.memory()
+    before = memory["free"]
+    say(f"RAM: {gb(before)} free of {gb(memory['total'])}.")
+    found = programs.closable(profiler.processes(), os.getpid())
+    if not found:
+        say(f"No other program of yours uses more than {gb(programs.BIG)} that this could close. "
+            "(The system's own programs and terminals are never offered.)")
+        return
+    if not (sys.stdin and sys.stdin.isatty()):
+        say("These use the most RAM. Run sparecore cleanup in a terminal to choose which to close:")
+        for p in found[:args.top]:
+            say(f"  {gb(p['ram']):>8}  {p['name']}")
+        return
+    if programs.offer(say, intro="These programs use the most RAM. Choose which to close:", found=found, top=args.top):
+        time.sleep(1)   # the system takes a moment to count the memory as free
+        after = profiler.memory()["free"]
+        say(f"RAM: {gb(after)} free now" + (f", {gb(after - before)} more than before." if after > before else "."))
+
+
 def remove(args):
     info = installed().get(args.model.lower())
     folder = info["folder"] if info else models_dir() / args.model.lower()
@@ -782,6 +804,9 @@ def parser():
     p.add_argument("folder", nargs="?")
     p.set_defaults(call=models_folder)
     sub.add_parser("update", help="install the newest version over this one").set_defaults(call=update)
+    p = sub.add_parser("cleanup", help="close programs that use a lot of RAM (you choose which)")
+    p.add_argument("--top", type=int, default=12, help="how many programs to show")
+    p.set_defaults(call=cleanup)
     return ap
 
 
