@@ -1956,7 +1956,8 @@ static void test_gq_experts(int H, int I, int K, int E, int rows, int tg, int tu
         }
         if (!exact && !scaled && rows <= 8) {
             /* every expert in memory (q36_expert_*_gq_ids): the layer's experts in one buffer, 4 KiB apart as a
-             * packed GGUF holds them, each choice's expert read from ids on the GPU: a pair's bits above */
+             * packed GGUF holds them, each choice's expert read from ids on the GPU, several rows a lane group: the
+             * references above (down's from this h), and a choice's bits the same alone as with the others */
             size_t stride = (bytes + 4095) / 4096 * 4096;
             q36_tensor *all = q36_tensor_new(stride * (size_t)E), *idt = q36_tensor_new((size_t)choices * 4);
             q36_tensor *h2 = q36_tensor_new((size_t)choices * I * 4), *y2 = q36_tensor_new((size_t)choices * H * 4);
@@ -1977,9 +1978,28 @@ static void test_gq_experts(int H, int I, int K, int E, int rows, int tg, int tu
                          gq_type_name(td), rows, pass ? " (id -1)" : "");
                 if (!ok2) { printf("%-34s FAIL  refused\n", name); g_failures++; }
                 size_t skip = pass ? 1 : 0;   /* the -1 choice is checked apart */
-                check_bits(name, F(h2) + skip * I, F(h) + skip * I, (size_t)(choices - (int)skip) * I);
-                check_bits(name, F(y2) + skip * H, F(y) + skip * H, (size_t)(choices - (int)skip) * H);
-                if (pass) { check_bits(name, F(h2), zero, (size_t)I); check_bits(name, F(y2), zero, (size_t)H); }
+                if (!pass) {
+                    check(name, F(h2), rh, hm, (size_t)choices * I, 3e-5);
+                    for (int p = 0; p < choices; p++) {
+                        const uint8_t *w = B(slot[ids[p]]);
+                        const float *hr = F(h2) + (size_t)p * I;
+                        for (int o = 0; o < H; o++) {
+                            gq_dequant_row(td, w + down + o * rbd, dr, I);
+                            double v = 0, m = 0;
+                            for (int j = 0; j < I; j++) { v += (double)dr[j] * hr[j]; m += fabs((double)dr[j] * hr[j]); }
+                            ry[(size_t)p * H + o] = v;
+                            ym[(size_t)p * H + o] = m + 1e-9;
+                        }
+                    }
+                    check(name, F(y2), ry, ym, (size_t)choices * H, 3e-5);
+                    memcpy(F(h1), F(h2), (size_t)choices * I * 4);   /* this pass's bits, for the next */
+                    memcpy(F(y1), F(y2), (size_t)choices * H * 4);
+                } else {
+                    check_bits(name, F(h2) + skip * I, F(h1) + skip * I, (size_t)(choices - (int)skip) * I);
+                    check_bits(name, F(y2) + skip * H, F(y1) + skip * H, (size_t)(choices - (int)skip) * H);
+                    check_bits(name, F(h2), zero, (size_t)I);
+                    check_bits(name, F(y2), zero, (size_t)H);
+                }
             }
             test_set_exact(1);
             if (q36_expert_gate_up_gq_ids(h2, x, idt, 0, choices, all, stride, E, rows, H, I, K, &t1)) {

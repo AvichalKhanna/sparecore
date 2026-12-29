@@ -3047,6 +3047,25 @@ kernel void q36_dot_gq_row32(device const uchar *w [[buffer(0)]],
     q36_dot_gq_lanes<32>(w, tab, x, y, p, 1, tg, lane);
 }
 
+// q36_dot_gq_row32's products, 4 outputs a SIMD group: the four rows' reads go out together, and each row's sum is
+// q36_dot_gq_row32's to the bit (QWEN36_DENSE_ROWS=1 keeps one output a group, to compare).
+kernel void q36_dot_gq_row32_r4(device const uchar *w [[buffer(0)]],
+                                device const int *tab [[buffer(1)]],
+                                device const float *x [[buffer(2)]],
+                                device float *y [[buffer(3)]],
+                                constant q36_gq_args &p [[buffer(4)]],
+                                uint tg [[threadgroup_position_in_grid]],
+                                ushort lane [[thread_index_in_simdgroup]]) {
+    uint o0 = tg * 4;
+    float s[4];
+    for (uint r = 0; r < 4; r++)
+        s[r] = q36_gqf_part(p.type, w + ulong(min(o0 + r, p.out - 1)) * p.row_bytes, x, p.in, lane, 32, tab);
+    for (uint r = 0; r < 4; r++) {
+        float sum = q36_gq_lanes_sum(s[r], 32);
+        if (o0 + r < p.out && lane == 0) y[o0 + r] = p.scale != 1.f ? sum * p.scale : sum;
+    }
+}
+
 // Weights 4 m .. 4 m + 3 of step q of the row at r (q36_gq_step's w[m], the same operations): the prompt kernels'
 // lanes decode their own weights straight into the matrix operands.
 inline float4 q36_gq_four(uint t, device const uchar *r, uint q, uint m, device const int *tab) {
@@ -3343,6 +3362,78 @@ Q36_EXPERT_GQ_IDS(q36_expert_gate_up_gq_ids32, q36_gate_up_gq_lanes, 32, x, h, I
 Q36_EXPERT_GQ_IDS(q36_expert_down_gq_ids, q36_down_gq_lanes, 0, h, y, H)
 Q36_EXPERT_GQ_IDS(q36_expert_down_gq_ids16, q36_down_gq_lanes, 16, h, y, H)
 Q36_EXPERT_GQ_IDS(q36_expert_down_gq_ids32, q36_down_gq_lanes, 32, h, y, H)
+
+// The same products, NR rows a lane group (gate_up: NR rows of gate and the same rows of up; down: NR rows), lpr
+// lanes a row over its steps of 32 inputs: a step's inputs are loaded once for the group's rows, and the rows' decodes
+// are independent work while the table reads wait. A row's sum is its own lanes' in a fixed order, so a choice's bits
+// do not depend on the others. The plain _ids kernels above take one row a lane group (QWEN36_IDS_ROWS=1).
+template <uint NR>
+inline void q36_gate_up_ids_rows(device const float *x, device float *h, constant q36_expert_gq_args &p,
+                                 device const uchar *w, uint choice, device const int *tab, uint tx, ushort lane) {
+    uint lpr = p.lpr, sh = ctz(lpr), at = lane & (lpr - 1), i0 = ((tx << (5 - sh)) + (lane >> sh)) * NR;
+    device const float *row = x + ulong(choice / p.K) * p.H;
+    float ag[NR], au[NR];
+    for (uint r = 0; r < NR; r++) ag[r] = au[r] = 0.f;
+    for (uint q = at; q < p.H / 32; q += lpr) {
+        float4 xv[8];
+        for (uint k = 0; k < 8; k++) xv[k] = q36_load4(row + 32 * q + 4 * k);
+        for (uint r = 0; r < NR; r++) {
+            ulong i = min(i0 + r, p.I - 1);
+            float4 v[8];
+            q36_gq_step(p.tg, w + i * p.rbg, q, tab, v);
+            for (uint k = 0; k < 8; k++) ag[r] += dot(v[k], xv[k]);
+            q36_gq_step(p.tu, w + p.up + i * p.rbu, q, tab, v);
+            for (uint k = 0; k < 8; k++) au[r] += dot(v[k], xv[k]);
+        }
+    }
+    for (uint r = 0; r < NR; r++) {
+        float g = q36_gq_lanes_sum(ag[r], lpr) * p.sg[0], u = q36_gq_lanes_sum(au[r], lpr) * p.su[0];
+        if (at == 0 && i0 + r < p.I) h[ulong(choice) * p.I + i0 + r] = g / (1.f + exp(-g)) * u;
+    }
+}
+
+template <uint NR>
+inline void q36_down_ids_rows(device const float *hin, device float *y, constant q36_expert_gq_args &p,
+                              device const uchar *w, uint choice, device const int *tab, uint tx, ushort lane) {
+    uint lpr = p.lpr, sh = ctz(lpr), at = lane & (lpr - 1), o0 = ((tx << (5 - sh)) + (lane >> sh)) * NR;
+    device const float *row = hin + ulong(choice) * p.I;
+    float a[NR];
+    for (uint r = 0; r < NR; r++) a[r] = 0.f;
+    for (uint q = at; q < p.I / 32; q += lpr) {
+        float4 xv[8];
+        for (uint k = 0; k < 8; k++) xv[k] = q36_load4(row + 32 * q + 4 * k);
+        for (uint r = 0; r < NR; r++) {
+            float4 v[8];
+            q36_gq_step(p.td, w + p.down + ulong(min(o0 + r, p.H - 1)) * p.rbd, q, tab, v);
+            for (uint k = 0; k < 8; k++) a[r] += dot(v[k], xv[k]);
+        }
+    }
+    for (uint r = 0; r < NR; r++) {
+        float v = q36_gq_lanes_sum(a[r], lpr) * p.sd[0];
+        if (at == 0 && o0 + r < p.H) y[ulong(choice) * p.H + o0 + r] = v;
+    }
+}
+
+#define Q36_EXPERT_GQ_IDS_ROWS(name, body, NR, in, out, W) \
+    kernel void name(device const float *in [[buffer(0)]], device const int *ids [[buffer(1)]], \
+                     device float *out [[buffer(2)]], constant q36_expert_gq_args &p [[buffer(3)]], \
+                     device const uchar *base [[buffer(4)]], constant q36_expert_ids_args &r [[buffer(5)]], \
+                     device const int *tab [[buffer(12)]], uint2 tg [[threadgroup_position_in_grid]], \
+                     ushort lane [[thread_index_in_simdgroup]]) { \
+        if (tg.y >= p.n) return; \
+        uint choice = p.first + tg.y; \
+        int e = ids[choice]; \
+        if (e >= 0 && uint(e) < r.E) { \
+            body<NR>(in, out, p, base + ulong(e) * r.stride, choice, tab, tg.x, lane); \
+            return; \
+        } \
+        uint sh = ctz(p.lpr), i0 = ((tg.x << (5 - sh)) + (lane >> sh)) * NR; \
+        if (!(lane & (p.lpr - 1))) \
+            for (uint k = 0; k < NR; k++) \
+                if (i0 + k < p.W) out[ulong(choice) * p.W + i0 + k] = 0.f; \
+    }
+Q36_EXPERT_GQ_IDS_ROWS(q36_expert_gate_up_gq_ids_r4, q36_gate_up_ids_rows, 4, x, h, I)
+Q36_EXPERT_GQ_IDS_ROWS(q36_expert_down_gq_ids_r8, q36_down_ids_rows, 8, h, y, H)
 
 // Prompt batches of the experts in fast mode, on the 8x8 matrix operations, as q36_expert_gate_up_mm and
 // q36_expert_down_mm compute our int4 slots: a threadgroup of 4 SIMD groups takes up to 64 choices of one slot (their

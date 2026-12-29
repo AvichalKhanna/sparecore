@@ -1554,9 +1554,10 @@ class Qwen36GgufGraphTest(GraphRuns):
     def test_resident(self):
         """Every expert in memory, on the packed layout: QWEN36_RESIDENT=1, or a cache the launcher sized for all of
         them. The experts are read in place, a decode step's layers go to the GPU with no wait between them, and each
-        choice's expert is read from the router's ids on the GPU. The layers, logits and text of the cache's runs, bit
-        for bit, in decode and in a prompt longer than a batch (which then runs batch by batch). Exact mode and the
-        link layout keep the cache, with a line when it was asked for."""
+        choice's expert is read from the router's ids on the GPU, several rows a lane group (other sums of the same
+        products: fast mode). The cache's text, and its layers and logits within 1e-4 of their largest value, in decode
+        and in a prompt longer than a batch (which then runs batch by batch). Exact mode and the link layout keep the
+        cache, with a line when it was asked for."""
         self.graph()
         packed = os.path.join(self.dir, "packed-resident")
         write_packed_copy(self.snap, packed)
@@ -1570,8 +1571,8 @@ class Qwen36GgufGraphTest(GraphRuns):
                 run = self.run_engine(prompt, n_new, {"SNAP": packed}, G_STREAM_CACHE, rows, env)
                 self.assert_gguf(run)
                 self.assertIn(line, run["stderr"])
-                for key in ("layers", "logits", "stdout"):
-                    self.assertEqual(run[key], cache[key], f"{env}: {key}")
+                self.assertEqual(run["stdout"], cache["stdout"], env)
+                self.assert_close(run, cache, 1e-4, f"{env}")
         exact = self.run_engine(PROMPT, 2, EXACT, {"SNAP": packed, "QWEN36_RESIDENT": "1"})
         self.assertIn("QWEN36_RESIDENT=1 ignored: exact mode", exact["stderr"])
         self.assertNotIn(line, exact["stderr"])

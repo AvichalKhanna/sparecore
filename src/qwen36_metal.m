@@ -65,7 +65,8 @@ enum {
     K_EXPERT_GATE_UP_GQ_VEC, K_EXPERT_DOWN_GQ_VEC, K_EXPERT_GATE_UP_GQ_MM, K_EXPERT_DOWN_GQ_MM, K_DOT_GQ_ROW32,
     K_EXPERT_GATE_UP_GQ_VEC32, K_EXPERT_DOWN_GQ_VEC16, K_EXPERT_DOWN_GQ_VEC32, K_EXPERT_GATE_UP_GQ_MM4,
     K_EXPERT_DOWN_GQ_MM4, K_EXPERT_GATE_UP_GQ_IDS, K_EXPERT_GATE_UP_GQ_IDS32, K_EXPERT_DOWN_GQ_IDS,
-    K_EXPERT_DOWN_GQ_IDS16, K_EXPERT_DOWN_GQ_IDS32, K_COUNT
+    K_EXPERT_DOWN_GQ_IDS16, K_EXPERT_DOWN_GQ_IDS32, K_EXPERT_GATE_UP_GQ_IDS_R4, K_EXPERT_DOWN_GQ_IDS_R8, K_DOT_GQ_ROW32_R4,
+    K_COUNT
 };
 static const char *const q36_kernel_names[K_COUNT] = {
     "q36_rmsnorm", "q36_rmsnorm_fast", "q36_dot_i8", "q36_gate", "q36_add",
@@ -94,6 +95,7 @@ static const char *const q36_kernel_names[K_COUNT] = {
     "q36_expert_down_gq_mm", "q36_dot_gq_row32", "q36_expert_gate_up_gq_vec32", "q36_expert_down_gq_vec16",
     "q36_expert_down_gq_vec32", "q36_expert_gate_up_gq_mm4", "q36_expert_down_gq_mm4", "q36_expert_gate_up_gq_ids",
     "q36_expert_gate_up_gq_ids32", "q36_expert_down_gq_ids", "q36_expert_down_gq_ids16", "q36_expert_down_gq_ids32",
+    "q36_expert_gate_up_gq_ids_r4", "q36_expert_down_gq_ids_r8", "q36_dot_gq_row32_r4",
 };
 
 static id<MTLDevice> g_device;
@@ -1504,7 +1506,13 @@ int q36_dot_gq(q36_tensor *y, q36_tensor *x, q36_tensor *w, int type, float scal
                          q36_gq_lanes(type, in)};
         /* fast mode: decode and verifies on q36_gq_lanes lanes a row (the one-row 32-lane kernel where it fits),
          * prompt batches on the matrix units */
-        int k = g_exact ? K_DOT_GQ_EXACT : rows == 1 && a.lpr == 32 ? K_DOT_GQ_ROW32 : rows <= 8 ? K_DOT_GQ_VEC
+        static int one = -1;   /* QWEN36_DENSE_ROWS=1: one output a SIMD group in decode, to compare */
+        if (one < 0) {
+            const char *v = getenv("QWEN36_DENSE_ROWS");
+            one = v && !strcmp(v, "1");
+        }
+        int k = g_exact ? K_DOT_GQ_EXACT : rows == 1 && a.lpr == 32 ? (one ? K_DOT_GQ_ROW32 : K_DOT_GQ_ROW32_R4)
+                : rows <= 8 ? K_DOT_GQ_VEC
                 : g_pipe[K_DOT_GQ_MM].maxTotalThreadsPerThreadgroup >= 128 ? K_DOT_GQ_MM : K_DOT_GQ_EXACT;
         id<MTLComputeCommandEncoder> e = q36_encoder(k);
         if (!e) return 0;
@@ -1514,6 +1522,8 @@ int q36_dot_gq(q36_tensor *y, q36_tensor *x, q36_tensor *w, int type, float scal
             [e setThreadgroupMemoryLength:32 * 32 * F4 atIndex:0];      /* the x tile */
             [e dispatchThreadgroups:MTLSizeMake((NSUInteger)(rows + 31) / 32, (NSUInteger)(out + 127) / 128, 1)
               threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        } else if (k == K_DOT_GQ_ROW32_R4) {
+            q36_groups(e, ((uint64_t)out + 3) / 4, 1);
         } else if (k == K_DOT_GQ_VEC || k == K_DOT_GQ_ROW32) {
             q36_groups(e, ((uint64_t)out + 32 / a.lpr - 1) / (32 / a.lpr), 1);
         } else {
@@ -1621,7 +1631,15 @@ static int q36_experts_gq_ids(int gate_up, q36_tensor *out, uint64_t out_bytes, 
         memcpy(a.su, t->su, sizeof a.su);
         memcpy(a.sd, t->sd, sizeof a.sd);
         struct { uint64_t stride; uint32_t E, pad; } r = {stride, (uint32_t)count, 0};
-        int kernel = gate_up ? (lpr == 32 ? K_EXPERT_GATE_UP_GQ_IDS32 : K_EXPERT_GATE_UP_GQ_IDS)
+        /* NR rows a lane group (4 for gate_up, 8 for down); QWEN36_IDS_ROWS=1 keeps one, to compare */
+        static int one = -1;
+        if (one < 0) {
+            const char *v = getenv("QWEN36_IDS_ROWS");
+            one = v && !strcmp(v, "1");
+        }
+        uint32_t nr = one ? 1 : gate_up ? 4 : 8;
+        int kernel = !one ? (gate_up ? K_EXPERT_GATE_UP_GQ_IDS_R4 : K_EXPERT_DOWN_GQ_IDS_R8)
+                     : gate_up ? (lpr == 32 ? K_EXPERT_GATE_UP_GQ_IDS32 : K_EXPERT_GATE_UP_GQ_IDS)
                      : lpr == 32 ? K_EXPERT_DOWN_GQ_IDS32 : lpr == 16 ? K_EXPERT_DOWN_GQ_IDS16 : K_EXPERT_DOWN_GQ_IDS;
         id<MTLComputeCommandEncoder> e = q36_encoder(kernel);
         q36_bind(e, in, 0); q36_bind(e, ids, 1); q36_bind(e, out, 2);
@@ -1629,8 +1647,8 @@ static int q36_experts_gq_ids(int gate_up, q36_tensor *out, uint64_t out_bytes, 
         q36_bind(e, experts, 4);
         [e setBytes:&r length:sizeof(r) atIndex:5];
         [e setBuffer:g_gq_table offset:0 atIndex:12];
-        uint64_t width = gate_up ? (uint64_t)inter : (uint64_t)hidden;
-        q36_groups(e, (width + 32 / lpr - 1) / (32 / lpr), (uint64_t)n);
+        uint64_t width = gate_up ? (uint64_t)inter : (uint64_t)hidden, per = (32 / lpr) * nr;   /* outputs a group */
+        q36_groups(e, (width + per - 1) / per, (uint64_t)n);
     }
     return 1;
 }
