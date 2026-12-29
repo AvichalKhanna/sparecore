@@ -1567,7 +1567,8 @@ class Qwen36GgufGraphTest(GraphRuns):
             cache = self.run_engine(prompt, n_new, {"SNAP": packed}, G_STREAM_CACHE, rows, {"QWEN36_RESIDENT": "0"})
             self.assert_gguf(cache)
             self.assertNotIn(line, cache["stderr"])
-            for env in ({"QWEN36_RESIDENT": "1"}, whole):
+            for env in ({"QWEN36_RESIDENT": "1"}, whole,
+                        {"QWEN36_RESIDENT": "1", "QWEN36_IDS_TABLES": "1", "QWEN36_FUSE": "1"}):
                 run = self.run_engine(prompt, n_new, {"SNAP": packed}, G_STREAM_CACHE, rows, env)
                 self.assert_gguf(run)
                 self.assertIn(line, run["stderr"])

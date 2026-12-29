@@ -2026,6 +2026,11 @@ int main(void) {
      * engine's requirements: there only the kernels' compilation is checked. */
     const char *device = q36_gpu_default_device_name();
     if (!*device) { puts("SKIPPED: no Metal device"); return 0; }
+    if (getenv("Q36_COMPILE_ONLY")) {           /* make test-metal-compile: the kernels compile, nothing runs */
+        if (!q36_gpu_compile_check()) { printf("FAILED: %s: the kernels did not compile (see above)\n", device); return 1; }
+        printf("%s: the kernels compile\n", device);
+        return 0;
+    }
     if (strstr(device, "Apple Paravirtual device")) {
         if (!q36_gpu_compile_check()) { printf("FAILED: %s: the kernels did not compile (see above)\n", device); return 1; }
         printf("SKIPPED: %s: the kernels compile, none runs here\n", device);

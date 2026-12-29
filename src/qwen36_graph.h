@@ -930,13 +930,25 @@ static void qg_advise_ahead(Model *m, Qwen36Graph *g, int il, int row) {
 }
 
 /* The shared expert of the batch on the GPU, into g->shared. */
+/* QWEN36_FUSE=1: decode's merged steps (q36_add_rmsnorm, q36_router_pick, q36_shared_gate_scale), one dispatch
+ * where there were two; fast mode only. */
+static int qg_fuse(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *v = getenv("QWEN36_FUSE");
+        on = v && !strcmp(v, "1") && !q36_gpu_is_exact();
+    }
+    return on;
+}
+
 static int qg_shared_gpu(Model *m, Qwen36Graph *g, QgLayer *L, int rows) {
     int H = m->c.hidden, SI = m->c.shared_inter;
     if (SI < 1) return 1;   /* Qwen3: no shared expert, g->shared stays zero (qg_rows) */
-    return qg_shared_mm(g->sg, g->post, &L->sh_g, rows) && qg_shared_mm(g->su, g->post, &L->sh_u, rows) &&
-           q36_silu_mul(g->sh, g->sg, g->su, rows * SI) && qg_shared_mm(g->shared, g->sh, &L->sh_d, rows) &&
-           q36_shared_gate(g->scalar, g->post, L->sh_gate, rows, H) &&
-           q36_scale_rows(g->shared, g->scalar, rows, H);
+    if (!(qg_shared_mm(g->sg, g->post, &L->sh_g, rows) && qg_shared_mm(g->su, g->post, &L->sh_u, rows) &&
+          q36_silu_mul(g->sh, g->sg, g->su, rows * SI) && qg_shared_mm(g->shared, g->sh, &L->sh_d, rows))) return 0;
+    if (qg_fuse() && !L->sh_gate) return 1;   /* a factor of 1 */
+    if (qg_fuse() && q36_shared_gate_scale(g->shared, g->post, L->sh_gate, rows, H)) return 1;
+    return q36_shared_gate(g->scalar, g->post, L->sh_gate, rows, H) && q36_scale_rows(g->shared, g->scalar, rows, H);
 }
 
 /* The shared expert on the CPU's matrix unit (qwen36_cpu_mm.h), from post as
@@ -1470,8 +1482,8 @@ static int qg_trunk(Model *m, Qwen36Graph *g, QgTrunk *t, int il, int rows, int 
     }
     int groups = c->n_group > 1 ? c->n_group : 1;
     ok = ok && qg_out(g, t->projected, attn_out, wo, rows) && qg_cut(g, c->is_attn[il] ? 1 : 0) &&
-         q36_add(t->sum, t->projected, t->x, rows * H) &&
-         q36_rmsnorm(t->post, t->sum, L->post_ln, rows, H, c->eps, 0);
+         ((qg_fuse() && q36_add_rmsnorm(t->sum, t->post, t->projected, t->x, L->post_ln, rows, H, c->eps)) ||
+          (q36_add(t->sum, t->projected, t->x, rows * H) && q36_rmsnorm(t->post, t->sum, L->post_ln, rows, H, c->eps, 0)));
     /* Decode: the next layer's router on this layer's residual guesses the
      * experts it will choose, so qg_moe can start reading them early. The two
      * routers go in one dispatch. */
@@ -1487,8 +1499,10 @@ static int qg_trunk(Model *m, Qwen36Graph *g, QgTrunk *t, int il, int rows, int 
              q36_rmsnorm(g->ahead, t->sum, g->L[il + 1].post_ln, rows, H, c->eps, 0) &&
              qg_router(g->ahead_logits, g->ahead, next, rows);
     else ok = ok && qg_router(t->logits, t->post, &L->router, rows);
-    ok = ok && q36_router_softmax(t->prob, t->logits, L->bias, rows, c->n_experts) &&
-         q36_router_select(t->ids, t->weights, t->prob, rows, c->n_experts, c->topk, groups, c->topk_group) &&
+    ok = ok && ((qg_fuse() && groups == 1 &&
+                 q36_router_pick(t->ids, t->weights, t->prob, t->logits, L->bias, rows, c->n_experts, c->topk)) ||
+                (q36_router_softmax(t->prob, t->logits, L->bias, rows, c->n_experts) &&
+                 q36_router_select(t->ids, t->weights, t->prob, rows, c->n_experts, c->topk, groups, c->topk_group))) &&
          qg_cut(g, 4);
     return ok;
 }

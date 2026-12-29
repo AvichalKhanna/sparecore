@@ -646,9 +646,11 @@ def cleanup(args):
 
 
 BENCH = (("default", {}),
+         ("cheaper unpacking", {"QWEN36_IDS_TABLES": "1"}),
+         ("merged small steps", {"QWEN36_FUSE": "1"}),
+         ("unpacking + merged", {"QWEN36_IDS_TABLES": "1", "QWEN36_FUSE": "1"}),
          ("several rows: experts", {"QWEN36_IDS_ROWS": "4"}),
          ("several rows: dense", {"QWEN36_DENSE_ROWS": "4"}),
-         ("several rows: both", {"QWEN36_IDS_ROWS": "4", "QWEN36_DENSE_ROWS": "4"}),
          ("experts through the cache", {"QWEN36_RESIDENT": "0"}))
 BENCH_PROMPT = "Write a long, detailed story about a lighthouse keeper and a storm. At least 600 words."
 
@@ -696,9 +698,11 @@ def bench(args):
                 answer = json.load(r)
             took = time.monotonic() - t0
             made = (answer.get("usage") or {}).get("completion_tokens") or 0
-            lines = re.findall(r"\[qwen36-metal\] decode: (\d+) tokens, ([0-9.]+) tok/s.*", log.read_text(errors="replace"))
+            lines = re.findall(r"\[qwen36-metal\] decode: \d+ tokens, ([0-9.]+) tok/s: (.*)", log.read_text(errors="replace"))
             # the engine's own measure of writing; without it (not the Mac's GPU), the answer's tokens over its time
-            speed = float(lines[-1][1]) if lines else (made / took if made and took > 0 else None)
+            speed = float(lines[-1][0]) if lines else (made / took if made and took > 0 else None)
+            if lines:
+                say(f"  {lines[-1][1]}")   # where a token's time goes: the GPU's busy time, the CPU's
         except OSError as error:   # the answer failed: the engine stopped, or the server refused
             say(f"  the answer failed ({error}). The end of the log:\n{log_tail(log)}")
         finally:

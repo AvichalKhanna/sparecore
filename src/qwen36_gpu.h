@@ -111,6 +111,10 @@ int q36_dot_i8_heads(q36_tensor *y, q36_tensor *x, q36_tensor *q, q36_tensor *sc
 int q36_dot_i8_cols(q36_tensor *y, int ldy, q36_tensor *x, q36_tensor *q, q36_tensor *sc, int rows, int in, int out);
 int q36_gate(q36_tensor *y, q36_tensor *x, q36_tensor *z, int n, int silu);
 int q36_add(q36_tensor *y, q36_tensor *x, q36_tensor *r, int n);
+/* Decode's merged steps (fast mode, up to Q36_ROW_ROWS rows; 0 with nothing encoded where they do not apply):
+ * sum = x + r and y = rmsnorm(sum) * (1 + w), the bits of q36_add then q36_rmsnorm; */
+int q36_add_rmsnorm(q36_tensor *sum, q36_tensor *y, q36_tensor *x, q36_tensor *r, q36_tensor *w, int rows, int dim,
+                    float eps);
 
 /* Gated DeltaNet. ring: conv history; state: high then low plane, or the
  * high plane only where q36_dn_high_only: fast mode, and a shape its kernels
@@ -170,6 +174,11 @@ int q36_router_select(q36_tensor *ids, q36_tensor *weights, q36_tensor *prob, in
 int q36_silu_mul(q36_tensor *h, q36_tensor *g, q36_tensor *u, int n);
 int q36_shared_gate(q36_tensor *gate, q36_tensor *x, q36_tensor *w, int rows, int hidden);
 int q36_scale_rows(q36_tensor *x, q36_tensor *s, int rows, int hidden);
+/* shared[row] *= sigmoid(x[row] . w), the sum in parallel (not q36_shared_gate's order); and q36_router_softmax then
+ * q36_router_select without groups, their bits, in one dispatch each (see q36_add_rmsnorm). */
+int q36_shared_gate_scale(q36_tensor *shared, q36_tensor *x, q36_tensor *w, int rows, int hidden);
+int q36_router_pick(q36_tensor *ids, q36_tensor *weights, q36_tensor *prob, q36_tensor *logits, q36_tensor *bias,
+                    int rows, int experts, int topk);
 
 /* Routed experts, by expert: hidden and inter multiples of 64, topk at most 8
  * (other shapes are refused). A slot holds planar int4 gate|up|down and, from

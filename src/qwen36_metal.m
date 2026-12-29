@@ -66,7 +66,7 @@ enum {
     K_EXPERT_GATE_UP_GQ_VEC32, K_EXPERT_DOWN_GQ_VEC16, K_EXPERT_DOWN_GQ_VEC32, K_EXPERT_GATE_UP_GQ_MM4,
     K_EXPERT_DOWN_GQ_MM4, K_EXPERT_GATE_UP_GQ_IDS, K_EXPERT_GATE_UP_GQ_IDS32, K_EXPERT_DOWN_GQ_IDS,
     K_EXPERT_DOWN_GQ_IDS16, K_EXPERT_DOWN_GQ_IDS32, K_EXPERT_GATE_UP_GQ_IDS_R4, K_EXPERT_DOWN_GQ_IDS_R8, K_DOT_GQ_ROW32_R4,
-    K_COUNT
+    K_EXPERT_GATE_UP_GQ_IDST, K_EXPERT_DOWN_GQ_IDST, K_ADD_RMSNORM_WIDE, K_SHARED_GATE_SCALE, K_ROUTER_PICK, K_COUNT
 };
 static const char *const q36_kernel_names[K_COUNT] = {
     "q36_rmsnorm", "q36_rmsnorm_fast", "q36_dot_i8", "q36_gate", "q36_add",
@@ -96,6 +96,8 @@ static const char *const q36_kernel_names[K_COUNT] = {
     "q36_expert_down_gq_vec32", "q36_expert_gate_up_gq_mm4", "q36_expert_down_gq_mm4", "q36_expert_gate_up_gq_ids",
     "q36_expert_gate_up_gq_ids32", "q36_expert_down_gq_ids", "q36_expert_down_gq_ids16", "q36_expert_down_gq_ids32",
     "q36_expert_gate_up_gq_ids_r4", "q36_expert_down_gq_ids_r8", "q36_dot_gq_row32_r4",
+    "q36_expert_gate_up_gq_idst", "q36_expert_down_gq_idst", "q36_add_rmsnorm_wide", "q36_shared_gate_scale",
+    "q36_router_pick",
 };
 
 static id<MTLDevice> g_device;
@@ -797,6 +799,23 @@ int q36_gate(q36_tensor *y, q36_tensor *x, q36_tensor *z, int n, int silu) {
     return 1;
 }
 
+int q36_add_rmsnorm(q36_tensor *sum, q36_tensor *y, q36_tensor *x, q36_tensor *r, q36_tensor *w, int rows, int dim,
+                    float eps) {
+    uint64_t bytes = (uint64_t)rows * dim * F4;
+    if (g_exact || rows < 1 || rows > Q36_ROW_ROWS || dim < 1024 || dim % 4 || !q36_fits(x, bytes) || !q36_fits(r, bytes) ||
+        !q36_fits(sum, bytes) || !q36_fits(y, bytes) || !q36_fits(w, (uint64_t)dim * F4) ||
+        (x->offset | r->offset | sum->offset | y->offset | w->offset) % 16 ||
+        g_pipe[K_ADD_RMSNORM_WIDE].maxTotalThreadsPerThreadgroup < 256) return 0;
+    @autoreleasepool {
+        q36_dense_args a = {0, (uint32_t)rows, (uint32_t)dim, 0, 0, eps, 0, 0, 0};
+        id<MTLComputeCommandEncoder> e = q36_encoder(K_ADD_RMSNORM_WIDE);
+        q36_bind(e, x, 0); q36_bind(e, r, 1); q36_bind(e, sum, 2); q36_bind(e, w, 3); q36_bind(e, y, 4);
+        [e setBytes:&a length:sizeof(a) atIndex:5];
+        q36_rows(e, (uint64_t)rows);
+    }
+    return 1;
+}
+
 int q36_add(q36_tensor *y, q36_tensor *x, q36_tensor *r, int n) {
     if (n < 1 || !q36_fits(x, n * F4) || !q36_fits(r, n * F4) || !q36_fits(y, n * F4)) return 0;
     @autoreleasepool {
@@ -1314,6 +1333,40 @@ int q36_shared_gate(q36_tensor *gate, q36_tensor *x, q36_tensor *w, int rows, in
     return 1;
 }
 
+int q36_shared_gate_scale(q36_tensor *shared, q36_tensor *x, q36_tensor *w, int rows, int hidden) {
+    uint64_t bytes = (uint64_t)rows * hidden * F4;
+    if (g_exact || !w || rows < 1 || rows > Q36_ROW_ROWS || hidden < 4 || hidden % 4 || !q36_fits(x, bytes) ||
+        !q36_fits(shared, bytes) || !q36_fits(w, (uint64_t)hidden * F4) || (x->offset | shared->offset | w->offset) % 16 ||
+        g_pipe[K_SHARED_GATE_SCALE].maxTotalThreadsPerThreadgroup < 256) return 0;
+    @autoreleasepool {
+        q36_router_args a = {(uint32_t)rows, (uint32_t)hidden, 0, 0, 1, 0, 1};
+        id<MTLComputeCommandEncoder> e = q36_encoder(K_SHARED_GATE_SCALE);
+        q36_bind(e, x, 0); q36_bind(e, w, 1); q36_bind(e, shared, 2);
+        [e setBytes:&a length:sizeof(a) atIndex:3];
+        q36_rows(e, (uint64_t)rows);
+    }
+    return 1;
+}
+
+int q36_router_pick(q36_tensor *ids, q36_tensor *weights, q36_tensor *prob, q36_tensor *logits, q36_tensor *bias,
+                    int rows, int experts, int topk) {
+    if (g_exact || rows < 1 || rows > Q36_ROW_ROWS || experts < 1 || experts > 256 || topk < 1 || topk > 8 ||
+        topk > experts || !q36_fits(logits, (uint64_t)rows * experts * F4) ||
+        !q36_fits(prob, (uint64_t)rows * experts * F4) || !q36_fits(bias, (uint64_t)experts * F4) ||
+        !q36_fits(ids, (uint64_t)rows * topk * 4) || !q36_fits(weights, (uint64_t)rows * topk * F4) ||
+        g_pipe[K_ROUTER_PICK].maxTotalThreadsPerThreadgroup < 256 ||
+        g_pipe[K_ROUTER_SOFTMAX_FAST].maxTotalThreadsPerThreadgroup < 256) return 0;
+    @autoreleasepool {
+        q36_router_args a = {(uint32_t)rows, 0, (uint32_t)experts, (uint32_t)topk, 1, 0, 0};
+        id<MTLComputeCommandEncoder> e = q36_encoder(K_ROUTER_PICK);
+        q36_bind(e, logits, 0); q36_bind(e, bias, 1); q36_bind(e, prob, 2); q36_bind(e, ids, 3);
+        q36_bind(e, weights, 4);
+        [e setBytes:&a length:sizeof(a) atIndex:5];
+        q36_rows(e, (uint64_t)rows);
+    }
+    return 1;
+}
+
 int q36_scale_rows(q36_tensor *x, q36_tensor *s, int rows, int hidden) {
     if (rows < 1 || hidden < 1 || !q36_fits(x, (uint64_t)rows * hidden * F4) || !q36_fits(s, (uint64_t)rows * F4))
         return 0;
@@ -1638,8 +1691,15 @@ static int q36_experts_gq_ids(int gate_up, q36_tensor *out, uint64_t out_bytes, 
             const char *v = getenv("QWEN36_IDS_ROWS");
             one = !(v && !strcmp(v, "4"));
         }
+        static int tables = -1;   /* QWEN36_IDS_TABLES=1: the decoders' tables in threadgroup memory */
+        if (tables < 0) {
+            const char *v = getenv("QWEN36_IDS_TABLES");
+            tables = v && !strcmp(v, "1");
+        }
         uint32_t nr = one ? 1 : gate_up ? 4 : 8;
-        int kernel = !one ? (gate_up ? K_EXPERT_GATE_UP_GQ_IDS_R4 : K_EXPERT_DOWN_GQ_IDS_R8)
+        int tt = gate_up ? K_EXPERT_GATE_UP_GQ_IDST : K_EXPERT_DOWN_GQ_IDST;
+        int use_tt = one && tables && g_pipe[tt].maxTotalThreadsPerThreadgroup >= 256;
+        int kernel = use_tt ? tt : !one ? (gate_up ? K_EXPERT_GATE_UP_GQ_IDS_R4 : K_EXPERT_DOWN_GQ_IDS_R8)
                      : gate_up ? (lpr == 32 ? K_EXPERT_GATE_UP_GQ_IDS32 : K_EXPERT_GATE_UP_GQ_IDS)
                      : lpr == 32 ? K_EXPERT_DOWN_GQ_IDS32 : lpr == 16 ? K_EXPERT_DOWN_GQ_IDS16 : K_EXPERT_DOWN_GQ_IDS;
         id<MTLComputeCommandEncoder> e = q36_encoder(kernel);
@@ -1649,7 +1709,12 @@ static int q36_experts_gq_ids(int gate_up, q36_tensor *out, uint64_t out_bytes, 
         [e setBytes:&r length:sizeof(r) atIndex:5];
         [e setBuffer:g_gq_table offset:0 atIndex:12];
         uint64_t width = gate_up ? (uint64_t)inter : (uint64_t)hidden, per = (32 / lpr) * nr;   /* outputs a group */
-        q36_groups(e, (width + per - 1) / per, (uint64_t)n);
+        if (use_tt) {
+            uint64_t groups = (width + per - 1) / per;   /* eight SIMD groups a threadgroup, one of these each */
+            [e dispatchThreadgroups:MTLSizeMake((NSUInteger)((groups + 7) / 8), (NSUInteger)n, 1)
+              threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        } else
+            q36_groups(e, (width + per - 1) / per, (uint64_t)n);
     }
     return 1;
 }

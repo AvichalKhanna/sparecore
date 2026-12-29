@@ -74,7 +74,7 @@ OBJS      += $(OBJ)/qwen36_tier.o $(OBJ)/cu_tier.o $(CUOBJS)
 LDLIBS    += -L$(CUDA_HOME)/lib64 -L$(CUDA_HOME)/lib -lcudart_static -lstdc++ -lrt
 endif
 
-.PHONY: all shaders check test test-aio test-metal-decoders test-metal-kernels test-metal-graph
+.PHONY: all shaders check test test-aio test-metal-decoders test-metal-compile test-metal-kernels test-metal-graph
 all: $(OUT)/qwen36 $(SPV) $(OUT)/backends
 shaders: $(SPV)
 
@@ -101,7 +101,7 @@ $(OUT)/shaders/%.spv: src/shaders/list.txt $(wildcard src/shaders/*.comp src/sha
 	@set -- $$(grep '^$* ' src/shaders/list.txt | tr -d '\r'); $(GLSLC) --target-env=vulkan1.2 $$3 src/shaders/$$2.comp -o $@ && echo "    $*.spv"
 
 PYTHON ?= python3
-test: test-aio test-metal-decoders
+test: test-aio test-metal-decoders $(if $(filter 1,$(METAL)),test-metal-compile)
 test-aio: $(OBJ)/test_aio_posix
 	$(OBJ)/test_aio_posix $(OBJ)/aio_test.bin
 $(OBJ)/test_aio_posix: tests/test_aio_posix.c src/mine_aio.h
@@ -115,10 +115,15 @@ $(OBJ)/test_metal_decoders: tests/test_metal_decoders.cpp tests/metal_decoders_r
 	$(PYTHON) tests/metal_decoders.py $(OBJ)/metal_decoders.inc
 	$(CC) -w -O2 -c tests/metal_decoders_ref.c -o $(OBJ)/metal_decoders_ref.o
 	$(CXX) -w -std=c++20 -O2 -ffp-contract=off -fsigned-char -DMETAL_DECODERS='"$(abspath $(OBJ))/metal_decoders.inc"' tests/test_metal_decoders.cpp $(OBJ)/metal_decoders_ref.o -o $@ -lm
+# the Metal kernels compile on this Mac (part of make test, so an install with kernels that do not compile keeps the
+# version it had)
+test-metal-compile: $(OBJ)/test_qwen36_kernels
+	Q36_COMPILE_ONLY=1 $(OBJ)/test_qwen36_kernels
 # the Metal kernels on this Mac's GPU
 test-metal-kernels: $(OBJ)/test_qwen36_kernels
 	$(OBJ)/test_qwen36_kernels
 	QWEN36_IDS_ROWS=4 QWEN36_DENSE_ROWS=4 $(OBJ)/test_qwen36_kernels
+	QWEN36_IDS_TABLES=1 $(OBJ)/test_qwen36_kernels
 $(OBJ)/test_qwen36_kernels: tests/test_qwen36_kernels.c $(OBJ)/qwen36_metal.o
 	$(CC) $(CFLAGS) -std=gnu2x $^ -o $@ $(LDLIBS)
 
