@@ -21,6 +21,13 @@
  * Switches: MINE_OVL=1 on (default off), MINE_OVL_THREADS loader threads (default 4).
  * Include in qwen36.c after moe_gq_decode (gq_rows_u, moe_gq_unit, gq_q8k_on, q36_gq_expert_store).
  */
+#if defined(__x86_64__) || defined(__i386__)
+#define MINE_OVL_RELAX() __builtin_ia32_pause()
+#elif defined(__aarch64__)
+#define MINE_OVL_RELAX() __asm__ __volatile__("yield" ::: "memory")
+#else
+#define MINE_OVL_RELAX() ((void)0)
+#endif
 #ifndef MINE_OVL_H
 #define MINE_OVL_H
 
@@ -200,7 +207,7 @@ static int mine_ovl_misses(Model *m, int layer, const float *x, const int *mi, c
         }
         if (done == n) break;
         const double tw = tm_now();
-        for (int spin = 0; __atomic_load_n(&g_ovl.nfin, __ATOMIC_ACQUIRE) == taken && spin < 1 << 12; spin++) __builtin_ia32_pause();
+        for (int spin = 0; __atomic_load_n(&g_ovl.nfin, __ATOMIC_ACQUIRE) == taken && spin < 1 << 12; spin++) MINE_OVL_RELAX();
         pthread_mutex_lock(&g_ovl.mx);
         while (g_ovl.nfin == taken) pthread_cond_wait(&g_ovl.cv_done, &g_ovl.mx);
         nb = 0; while (taken < g_ovl.nfin) batch[nb++] = g_ovl.fin[taken++];
