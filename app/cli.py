@@ -437,6 +437,7 @@ def where_it_goes(plan):
     parts, ssd = [], m["experts_from_ssd_gb"]
     if m["shared"]:
         parts.append(f"in memory, for the GPU: {g(m['dense_gb'] + plan['cache_gb'])}" + (
+            " (all of it, read in place)" if m.get("resident") else
             " (all of it)" if ssd < 0.05 else f" (the dense part and {plan['slots']} experts a layer)"))
     else:
         if plan["vram_gb"]:
@@ -664,6 +665,7 @@ def bench(args):
         return
     folder, name, _, plan = plan_start(args)
     log = home() / "bench.log"
+    log.write_bytes(b"")   # this bench's runs, one after another
     results = []
     for label, env in BENCH[:args.runs]:
         # the last run's engine has to be gone first: two would fight over the memory
@@ -672,7 +674,9 @@ def bench(args):
                                             or not port_free(args.port)):
             time.sleep(1)
         say(f"\n{label}: starting {name}...")
-        with open(log, "wb") as out:
+        with open(log, "ab") as out:
+            out.write(f"\n===== {label} =====\n".encode())
+            out.flush()
             server = subprocess.Popen([sys.executable, str(ROOT / "app" / "cli.py"), "run", str(folder), "--port",
                                        str(args.port), *(["--force"] if args.force else [])],
                                       env={**os.environ, "SPARECORE_NO_UPDATE_CHECK": "1", **env},
@@ -700,7 +704,8 @@ def bench(args):
                 answer = json.load(r)
             took = time.monotonic() - t0
             made = (answer.get("usage") or {}).get("completion_tokens") or 0
-            lines = re.findall(r"\[qwen36-metal\] decode: \d+ tokens, ([0-9.]+) tok/s: (.*)", log.read_text(errors="replace"))
+            mine = log.read_text(errors="replace").rsplit(f"===== {label} =====", 1)[-1]   # this run's part
+            lines = re.findall(r"\[qwen36-metal\] decode: \d+ tokens, ([0-9.]+) tok/s: (.*)", mine)
             # the engine's own measure of writing; without it (not the Mac's GPU), the answer's tokens over its time
             speed = float(lines[-1][0]) if lines else (made / took if made and took > 0 else None)
             if lines:

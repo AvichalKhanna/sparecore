@@ -140,7 +140,7 @@ class OtherGpus(unittest.TestCase):
         whole = cli.where_it_goes(self.plan(mac, free=20 * GIB / GB, model="qwen3-coder", backends=("metal",)))
         self.assertIn("RAM 20.0 GB free of", whole[0])
         self.assertIn("the same memory as the RAM", whole[0])
-        self.assertIn("(all of it)", whole[1])
+        self.assertIn("(all of it, read in place)", whole[1])
         self.assertIn("from the SSD: nothing", whole[1])
         tight = cli.where_it_goes(planner.make_plan(FACTS["qwen3.6"], pc(3), backends=("cuda",)))
         self.assertIn("free of 4.0 GB", tight[0])

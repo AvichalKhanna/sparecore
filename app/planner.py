@@ -150,13 +150,20 @@ def make_plan(facts, snap, use_gpu=True, backends=("cuda",), igpu=False):
         need = in_ram + least + TIGHT_GB
         env["RAM_GB"] = f"{dense + embed + LOAD_GB + cache:.2f}"
         slots = min(facts["experts"], int(cache / (facts["layers"] * slot) + 1e-6))
+        # The Mac's GPU reads the experts in place from the model file when all of it fits in memory: nothing is copied,
+        # and the file's pages count as free already (macOS counts cached files as free), so it needs the model, the
+        # engine and 1 GB of room, not the cache's margin on top. Then it waits for the GPU once a word, not each layer.
+        resident = metal and dense + embed + facts["expert_bytes"] / GB + ENGINE_GB + RESERVE_GB <= free
+        if resident:
+            cache = facts["expert_bytes"] / GB
+            env["QWEN36_RESIDENT"] = "1"
         if metal:
             env["QWEN_EXPERT_CACHE_BYTES"] = str(int(cache * GB))   # the Metal engine's own cache, for all layers
-        if free >= need and free - in_ram - cache < min(reserve, RESERVE_GB) - 0.05:
+        if not resident and free >= need and free - in_ram - cache < min(reserve, RESERVE_GB) - 0.05:
             warnings.append("memory is tight: closing other programs will make it faster")
             short = True
     else:
-        need = in_ram + TIGHT_GB
+        need, resident = in_ram + TIGHT_GB, False
     need = max(need, dense + embed + 0.3)   # the dense part passes through RAM while the model loads
     if free < need:
         problems.append(f"about {need:.1f} GB of free RAM is needed and {free:.1f} GB is free")
@@ -178,6 +185,6 @@ def make_plan(facts, snap, use_gpu=True, backends=("cuda",), igpu=False):
                "gpu": used and {"name": used["name"], "free_gb": used.get("free", 0) / GB, "total_gb": used.get("total", 0) / GB},
                "model_gb": dense + embed + experts, "dense_gb": dense, "experts_gb": experts,
                "dense_on_gpu": on_gpu or metal, "experts_on_card_gb": min(on_card, experts),
-               "experts_from_ssd_gb": max(0.0, experts - cache - on_card)}
+               "experts_from_ssd_gb": max(0.0, experts - cache - on_card), "resident": resident}
     return Plan(ok=not problems, problems=problems, warnings=warnings, env=env, cache_gb=round(cache, 2),
                 slots=slots, gpu=gpu, need_ram_gb=round(need, 2), vram_gb=vram, short=short, machine=machine)
