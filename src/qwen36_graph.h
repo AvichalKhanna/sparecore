@@ -930,13 +930,14 @@ static void qg_advise_ahead(Model *m, Qwen36Graph *g, int il, int row) {
 }
 
 /* The shared expert of the batch on the GPU, into g->shared. */
-/* QWEN36_FUSE=1: decode's merged steps (q36_add_rmsnorm, q36_router_pick, q36_shared_gate_scale), one dispatch
- * where there were two; fast mode only. */
+/* Decode's merged steps (q36_add_rmsnorm, q36_router_pick, q36_shared_gate_scale), one dispatch where there were
+ * two; fast mode only, QWEN36_FUSE=0 turns them off (measured 30 December 2026 on an M5 Pro: 63.1 tok/s against 62.0,
+ * 1009 dispatches a token against 1105). */
 static int qg_fuse(void) {
     static int on = -1;
     if (on < 0) {
         const char *v = getenv("QWEN36_FUSE");
-        on = v && !strcmp(v, "1") && !q36_gpu_is_exact();
+        on = !(v && !strcmp(v, "0")) && !q36_gpu_is_exact();
     }
     return on;
 }

@@ -647,14 +647,11 @@ def cleanup(args):
 
 
 BENCH = (("default", {}),
-         ("GPU keep-alive off", {"QWEN36_METAL_KEEPALIVE": "0"}),
+         ("steps not merged", {"QWEN36_FUSE": "0"}),
          ("cheaper unpacking", {"QWEN36_IDS_TABLES": "1"}),
-         ("merged small steps", {"QWEN36_FUSE": "1"}),
-         ("unpacking + merged", {"QWEN36_IDS_TABLES": "1", "QWEN36_FUSE": "1"}),
-         ("all three", {"QWEN36_IDS_TABLES": "1", "QWEN36_FUSE": "1", "QWEN36_METAL_KEEPALIVE": "0"}),
          ("several rows: experts", {"QWEN36_IDS_ROWS": "4"}),
          ("several rows: dense", {"QWEN36_DENSE_ROWS": "4"}),
-         ("experts through the cache", {"QWEN36_RESIDENT": "0"}))
+         ("each kernel timed (slow)", {"QWEN36_PROFILE": "1"}))
 BENCH_PROMPT = "Write a long, detailed story about a lighthouse keeper and a storm. At least 600 words."
 
 
@@ -710,12 +707,18 @@ def bench(args):
             speed = float(lines[-1][0]) if lines else (made / took if made and took > 0 else None)
             if lines:
                 say(f"  {lines[-1][1]}")   # where a token's time goes: the GPU's busy time, the CPU's
+            if "QWEN36_PROFILE" in env:   # the last report of each kernel's time; its speed is not the engine's
+                report = mine.rsplit("QWEN36_PROFILE:", 1)
+                if len(report) == 2:
+                    say("  QWEN36_PROFILE:" + "\n".join(report[1].splitlines()[:21]))
+                speed = None
         except OSError as error:   # the answer failed: the engine stopped, or the server refused
             say(f"  the answer failed ({error}). The end of the log:\n{log_tail(log)}")
         finally:
             stop_server(server)
         results.append((label, speed))
-        say(f"  {label}: " + (f"{speed:.1f} words (tokens) a second" if speed else "no speed line in the log"))
+        if "QWEN36_PROFILE" not in env:
+            say(f"  {label}: " + (f"{speed:.1f} words (tokens) a second" if speed else "no speed line in the log"))
     say("\nResults (the engine's own measure while writing):")
     for label, speed in results:
         say(f"  {label:28} " + (f"{speed:6.1f} tok/s" if speed else "     -"))
