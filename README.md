@@ -13,27 +13,39 @@
   <a href="https://github.com/AvichalKhanna/sparecore/stargazers"><img src="https://img.shields.io/github/stars/AvichalKhanna/sparecore" alt="GitHub stars"></a>
 </p>
 
-SpareCore is a free, open source engine that runs large AI models on ordinary Windows laptops. It is built for small PCs. It shares the model between your graphics card, RAM and SSD, so a model can run even when it is too big for your memory. It works on your own computer, so your chats stay there.
+SpareCore is a free, open source engine that runs large AI models on ordinary laptops. It is built for small PCs. It shares the model between your graphics card, RAM and SSD, so a model can run even when it is too big for your memory. It works on your own computer, so your chats stay there.
 
 ⭐ **Good AI shouldn't need an expensive PC. If you agree, star this repo** and help more people find SpareCore.
 
 ## Install
 
-Open PowerShell and paste this:
+**Windows:** open PowerShell and paste this:
 
 ```powershell
 irm https://raw.githubusercontent.com/AvichalKhanna/sparecore/main/install.ps1 | iex
 ```
 
+**Mac with Apple Silicon, or Linux (new, experimental):** open a terminal and paste this. It builds SpareCore on your computer, which takes a minute or two:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/AvichalKhanna/sparecore/ports/install.sh | sh
+```
+
 Then open a new terminal and start chatting:
 
-```powershell
+```
 sparecore chat qwen3.6
 ```
 
 It asks before it downloads the model (12.6 GB). To try something small first, use `sparecore chat qwen3-0.6b` (0.4 GB).
 
-**You need:** Windows 10 or 11 (64-bit), an NVIDIA card (GTX 16 series or newer), about 2.1 GB of free RAM, and an SSD with 25.4 GB free for the setup of Qwen3.6.
+**You need** about 2.1 GB of free RAM and an SSD with 25.4 GB free for the setup of Qwen3.6, and one of these:
+
+- **Windows** 10 or 11 (64-bit) with an NVIDIA card (GTX 16 series or newer)
+- **Mac** with Apple Silicon (M1 or newer), Apple's command line tools and [Homebrew](https://brew.sh)
+- **Linux** on a 64-bit PC, with GCC, make, git and Python 3.10 or newer. It uses your graphics card through Vulkan (Intel, AMD, NVIDIA) or CUDA when their tools are installed, and tells you what to add.
+
+On Mac and Linux, SpareCore passes all our tests on small models, but Metal has not run on a real Mac yet, and we have not measured its speed there. [Tell us what you get](https://github.com/AvichalKhanna/sparecore/issues).
 
 Prefer a file? [Download the zip](https://github.com/AvichalKhanna/sparecore/releases/latest) and run `sparecore.cmd` in it. The programs are not signed yet, so Windows may warn you.
 
@@ -130,9 +142,8 @@ Experimental means it should run, but we have not checked its answers and speed.
 
 - Faster reading of long prompts (about 75 tokens a second today)
 - A better KV cache, kept between sessions
-- Linux
-- Apple Silicon, with Metal
-- Intel and AMD graphics cards
+- Tests on real Macs and Intel graphics cards, and speeds measured on them
+- Intel and AMD graphics cards on Windows, through Vulkan, in the next release
 
 ## Questions
 
@@ -160,7 +171,9 @@ Rearranging the file does not change the model. We have not yet compared the ans
 <details>
 <summary><b>How do I remove it?</b></summary>
 
-Run `uninstall.ps1` in its folder, `%LOCALAPPDATA%\Programs\SpareCore Engine`. Your models are kept, and it shows you where.
+On Windows, run `uninstall.ps1` in its folder, `%LOCALAPPDATA%\Programs\SpareCore Engine`. Your models are kept, and it shows you where.
+
+On Mac and Linux, run `rm -rf ~/.sparecore ~/.local/bin/sparecore`. Your models stay in `~/.local/share/SpareCore Engine`.
 
 </details>
 

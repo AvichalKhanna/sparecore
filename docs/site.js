@@ -47,7 +47,7 @@
   all(".js-copy").forEach(function (b) {
     b.addEventListener("click", function () {
       var code = one("code", b.parentElement);
-      function done() { b.textContent = "Copied"; setTimeout(function () { b.textContent = "Copy"; }, 2000); thanks("Copied", "Paste it into PowerShell. When it has finished, open a new terminal and run:", "sparecore chat qwen3.6"); }
+      function done() { b.textContent = "Copied"; setTimeout(function () { b.textContent = "Copy"; }, 2000); thanks("Copied", b.parentElement.getAttribute("data-next") || "Paste it into PowerShell. When it has finished, open a new terminal and run:", "sparecore chat qwen3.6"); }
       function select() { getSelection().selectAllChildren(code); b.textContent = "Ctrl+C"; setTimeout(function () { b.textContent = "Copy"; }, 3000); }
       if (navigator.clipboard) navigator.clipboard.writeText(code.textContent).then(done, select); else select();
     });
