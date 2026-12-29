@@ -370,9 +370,13 @@ def check_fit(facts, args):
 
 
 def port_free(port):
+    """Whether a server could listen on the port. On macOS and Linux a port that a server just left stays in
+    TIME_WAIT for a minute; the server binds it anyway (SO_REUSEADDR, as Python's servers do), so the check does too."""
     with socket.socket() as s:
         if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
             s.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        else:
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         try:
             s.bind(("127.0.0.1", port))
             return True
@@ -658,6 +662,11 @@ def bench(args):
     log = home() / "bench.log"
     results = []
     for label, env in BENCH[:args.runs]:
+        # the last run's engine has to be gone first: two would fight over the memory
+        until = time.monotonic() + 60
+        while time.monotonic() < until and (any(p["name"].lower() == ENGINE_NAME for p in profiler.processes())
+                                            or not port_free(args.port)):
+            time.sleep(1)
         say(f"\n{label}: starting {name}...")
         with open(log, "wb") as out:
             server = subprocess.Popen([sys.executable, str(ROOT / "app" / "cli.py"), "run", str(folder), "--port",
@@ -671,8 +680,12 @@ def bench(args):
             started = time.monotonic()
             while not (model := chat.running_model(args.port)):
                 if server.poll() is not None or time.monotonic() - started > 900:
-                    raise Stop(f"{name} did not start. The end of {log}:\n{log_tail(log)}")
+                    break
                 time.sleep(0.5)
+            if not model:
+                say(f"  {name} did not start with this choice. The end of its log:\n{log_tail(log)}")
+                results.append((label, None))
+                continue
             say("  writing...")
             body = json.dumps({"model": model, "max_tokens": args.tokens, "stream": False,
                                "messages": [{"role": "user", "content": BENCH_PROMPT}]}).encode()
@@ -686,6 +699,8 @@ def bench(args):
             lines = re.findall(r"\[qwen36-metal\] decode: (\d+) tokens, ([0-9.]+) tok/s.*", log.read_text(errors="replace"))
             # the engine's own measure of writing; without it (not the Mac's GPU), the answer's tokens over its time
             speed = float(lines[-1][1]) if lines else (made / took if made and took > 0 else None)
+        except OSError as error:   # the answer failed: the engine stopped, or the server refused
+            say(f"  the answer failed ({error}). The end of the log:\n{log_tail(log)}")
         finally:
             stop_server(server)
         results.append((label, speed))
