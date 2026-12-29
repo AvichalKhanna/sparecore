@@ -3316,6 +3316,34 @@ Q36_EXPERT_GQ_VEC(q36_expert_down_gq_vec, q36_down_gq_lanes, 0, h, y)
 Q36_EXPERT_GQ_VEC(q36_expert_down_gq_vec16, q36_down_gq_lanes, 16, h, y)
 Q36_EXPERT_GQ_VEC(q36_expert_down_gq_vec32, q36_down_gq_lanes, 32, h, y)
 
+// Decode with every expert in memory (q36_expert_*_gq_ids): a layer's experts in one buffer, expert e at e * stride (a
+// packed GGUF's slots, gate | up | down), and each choice's expert read from the router's ids on the GPU: no pairs, and
+// no wait for the CPU between the router and the experts. Choice c = p.first + tg.y, of row c / K. The rows as the
+// _vec kernels compute them (a pair's bits there); an id outside [0, E), a degraded selection, writes zeros, which its
+// weight of -1e30 leaves at zero in expert_sum.
+struct q36_expert_ids_args { ulong stride; uint E; };
+#define Q36_EXPERT_GQ_IDS(name, body, LPR, in, out, W) \
+    kernel void name(device const float *in [[buffer(0)]], device const int *ids [[buffer(1)]], \
+                     device float *out [[buffer(2)]], constant q36_expert_gq_args &p [[buffer(3)]], \
+                     device const uchar *base [[buffer(4)]], constant q36_expert_ids_args &r [[buffer(5)]], \
+                     device const int *tab [[buffer(12)]], uint2 tg [[threadgroup_position_in_grid]], \
+                     ushort lane [[thread_index_in_simdgroup]]) { \
+        if (tg.y >= p.n) return; \
+        uint choice = p.first + tg.y; \
+        int e = ids[choice]; \
+        if (e >= 0 && uint(e) < r.E) { \
+            body<LPR>(in, out, p, base + ulong(e) * r.stride, choice, 0, tab, tg.x, lane); \
+            return; \
+        } \
+        uint lpr = LPR ? LPR : p.lpr, sh = ctz(lpr), i = (tg.x << (5 - sh)) + (lane >> sh); \
+        if (!(lane & (lpr - 1)) && i < p.W) out[ulong(choice) * p.W + i] = 0.f; \
+    }
+Q36_EXPERT_GQ_IDS(q36_expert_gate_up_gq_ids, q36_gate_up_gq_lanes, 0, x, h, I)
+Q36_EXPERT_GQ_IDS(q36_expert_gate_up_gq_ids32, q36_gate_up_gq_lanes, 32, x, h, I)
+Q36_EXPERT_GQ_IDS(q36_expert_down_gq_ids, q36_down_gq_lanes, 0, h, y, H)
+Q36_EXPERT_GQ_IDS(q36_expert_down_gq_ids16, q36_down_gq_lanes, 16, h, y, H)
+Q36_EXPERT_GQ_IDS(q36_expert_down_gq_ids32, q36_down_gq_lanes, 32, h, y, H)
+
 // Prompt batches of the experts in fast mode, on the 8x8 matrix operations, as q36_expert_gate_up_mm and
 // q36_expert_down_mm compute our int4 slots: a threadgroup of 4 SIMD groups takes up to 64 choices of one slot (their
 // range in pairs, q36_expert_ranges) and 64 columns, SIMD group sg 16 of the columns for all the choices (gate_up:

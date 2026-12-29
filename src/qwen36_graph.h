@@ -51,6 +51,8 @@ struct Qwen36Graph {
     const char *map_base;
     size_t map_bytes;
     q36_map **gmap;                             /* a GGUF's parts (qwen_gguf_map), and the bytes seen in them */
+    q36_tensor **res;                           /* qg_resident_open: each layer's experts seen in place, else NULL */
+    int resident;
     size_t gmap_bytes;
     QgLayer *L;
     QgDense head;
@@ -441,6 +443,8 @@ static void qg_free(Model *m) {
     for (size_t k = 0; k < sizeof(t) / sizeof(t[0]); k++) q36_tensor_free(t[k]);
     qg_dense_free(&g->mtp_fc);
     free(g->h_rows); free(g->mtp_pend);
+    for (int i = 0; g->res && i < m->c.n_layers; i++) q36_tensor_free(g->res[i]);
+    free(g->res);
     q36_map_free(g->map);
     for (int p = 0; g->gmap && p < g_gg.n_files; p++) q36_map_free(g->gmap[p]);
     free(g->gmap);
@@ -451,6 +455,66 @@ static void qg_free(Model *m) {
 #endif
     free(g);
     m->graph = NULL;
+}
+
+/* Every expert in memory: the launcher's cache holds all of them (QWEN_EXPERT_CACHE_BYTES at least the experts'
+ * bytes), or QWEN36_RESIDENT=1; a packed GGUF (`coli import --mode copy`, what SpareCore prepares) in fast mode.
+ * Each layer's experts are then seen in place, one window of the mapped file a layer, and the cache is never filled
+ * (its slots are allocated on first use, so they take no memory). Decode waits for the GPU once a token instead of
+ * at every layer (qg_layer_ids): the experts' kernels read each choice's expert from the router's ids on the GPU.
+ * Prompts run batch by batch with every expert at hand (qg_moe_resident). QWEN36_RESIDENT=0 keeps the cache. */
+static void qg_resident_open(Model *m, Qwen36Graph *g) {
+    Cfg *c = &m->c;
+    const char *v = getenv("QWEN36_RESIDENT"), *why = NULL;
+    if (v && !strcmp(v, "0")) return;
+    int forced = v && !strcmp(v, "1");
+    size_t total = 0, most = 0;
+    if (!g_gguf || !g->gmap) why = "the model is not a GGUF";
+    else if (q36_gpu_is_exact()) why = "exact mode reads every expert through the cache";
+    else if (m->layer_lo != 0 || m->layer_hi != c->n_layers) why = "this engine holds only some of the layers";
+    else if (c->n_experts < 1 || c->topk < 1 || c->topk > 8) why = "its experts' shape";
+    for (int il = 0; !why && il < c->n_layers; il++) {
+        if (q36_dense_l(c, il)) continue;
+        const GqExp *x = &m->gqx[il];
+        size_t bytes = (size_t)x->stride * (size_t)c->n_experts;
+        if (!x->packed) why = "the model is not prepared with its experts packed (`coli import --mode copy`)";
+        else if (x->sg || x->su || x->sd) why = "its experts carry scale factors";
+        else if (x->packed->file < 0 || x->packed->file >= g_gg.n_files ||
+                 x->packed->off + bytes > g_gg_map_bytes[x->packed->file]) why = "its expert tensors";
+        total += bytes;
+        if (bytes > most) most = bytes;
+    }
+    if (why) {
+        if (forced) fprintf(stderr, "[qwen36-metal] QWEN36_RESIDENT=1 ignored: %s\n", why);
+        return;
+    }
+    if (!forced && m->global_cache_budget + ((size_t)1 << 20) < total) return;   /* not all of them: the cache */
+    g->res = calloc((size_t)c->n_layers, sizeof *g->res);
+    int ok = g->res != NULL;
+    long page = sysconf(_SC_PAGESIZE);
+    for (int il = 0; ok && il < c->n_layers; il++) {
+        if (q36_dense_l(c, il)) continue;
+        const gguf_tensor *t = m->gqx[il].packed;
+        size_t bytes = (size_t)m->gqx[il].stride * (size_t)c->n_experts;
+        ok = (g->res[il] = q36_map_view_own(g->gmap[t->file], (size_t)t->off, bytes)) != NULL;
+        /* the system reads them ahead now, instead of page by page at the first tokens */
+        if (ok && page > 0) {
+            uintptr_t at = (uintptr_t)g_gg_map[t->file] + (uintptr_t)t->off, lo = at & ~(uintptr_t)(page - 1);
+            madvise((void *)lo, bytes + (size_t)(at - lo), MADV_WILLNEED);
+        }
+    }
+    if (!ok) {
+        for (int il = 0; g->res && il < c->n_layers; il++) q36_tensor_free(g->res[il]);
+        free(g->res);
+        g->res = NULL;
+        fprintf(stderr, "[qwen36-metal] the experts stay in the cache: the GPU could not see a layer's experts "
+                        "(%.0f MB) in place\n", most / 1e6);
+        return;
+    }
+    g->resident = 1;
+    g->stream_enabled = 0;   /* streaming a prompt's experts saves reads from the SSD: there are none */
+    fprintf(stderr, "[qwen36-metal] every expert in memory (%.2f GB, read in place from the model file): decode waits "
+                    "for the GPU once a token, not at every layer\n", total / 1e9);
 }
 
 static int qg_create(Model *m) {
@@ -495,6 +559,7 @@ static int qg_create(Model *m) {
         if (!g_gg_map || !(g->gmap = calloc((size_t)g_gg.n_files, sizeof *g->gmap))) goto failed;
         for (int p = 0; p < g_gg.n_files; p++)
             if (!(g->gmap[p] = q36_map_new(g_gg_map[p], g_gg_map_bytes[p]))) goto failed;
+        qg_resident_open(m, g);   /* every expert in memory: no cache, and no streaming of prompts */
     }
     g->L = calloc((size_t)c->n_layers + m->mtp, sizeof(QgLayer));
     if (!g->L) goto failed;
@@ -1159,6 +1224,70 @@ static int qg_moe(Model *m, Qwen36Graph *g, int il, int rows, FILE *lf) {
     return ok;
 }
 
+/* qg_moe with every expert in memory (qg_resident_open), for a prompt's batch or a verify: the choices sorted by
+ * expert as there, each group of top-k experts bound as views of the layer's window (no copy, no lease), all the
+ * groups encoded at once with no wait between them. Each choice is computed alone and expert_sum adds them in the
+ * router's order, so the bits are qg_moe's. */
+static int qg_moe_resident(Model *m, Qwen36Graph *g, int il, int rows, FILE *lf) {
+    Cfg *c = &m->c;
+    int H = c->hidden, K = c->topk, E = c->n_experts, n = rows * K;
+    size_t stride = (size_t)m->gqx[il].stride;
+    qg_route_degrade(m, g, il, 0, rows);
+    const int32_t *ids = q36_tensor_data(g->ids);
+    uint32_t *pairs = q36_tensor_data(g->pairs);
+    int first[257] = {0}, fill[256], experts[256], ne = 0;
+    if (E > 256) return 0;
+    for (int p = 0; p < n; p++) {
+        if (ids[p] < 0 || ids[p] >= E) return 0;
+        first[ids[p] + 1]++;
+    }
+    for (int e = 0; e < E; e++) {
+        if (first[e + 1]) experts[ne++] = e;
+        first[e + 1] += first[e];
+    }
+    memcpy(fill, first, (size_t)E * sizeof(int));
+    for (int p = 0; p < n; p++) pairs[fill[ids[p]]++] = (uint32_t)p;
+    for (int i = 0; i < ne; i++)                /* the slot of each expert in its group */
+        for (int q = first[experts[i]]; q < first[experts[i] + 1]; q++) pairs[q] |= (uint32_t)(i % K) << 28;
+    int ok = (c->shared_inter < 1 || qg_shared_gpu(m, g, &g->L[il], rows)) && qg_cut(g, 3);
+    if (rows > 1) q36_gpu_keepalive(0.25);
+    for (int g0 = 0; ok && g0 < ne; g0 += K) {
+        int ng = ne - g0 < K ? ne - g0 : K, eids[8];
+        q36_tensor *gpu[8] = {0};
+        for (int j = 0; j < 8; j++) {
+            eids[j] = j < ng ? experts[g0 + j] : -1;
+            if (j < ng && !(gpu[j] = q36_tensor_view(g->res[il], (size_t)experts[g0 + j] * stride, stride))) ok = 0;
+        }
+        int a = first[experts[g0]], b = first[experts[g0 + ng - 1] + 1];
+        ok = ok && qg_experts(m, g, il, 0, a, b - a, gpu, eids, rows) && qg_experts(m, g, il, 1, a, b - a, gpu, eids, rows);
+        for (int j = 0; j < 8; j++) q36_tensor_free(gpu[j]);   /* the descriptors only: the commands keep the buffer */
+    }
+    ok = ok && q36_expert_sum(g->x, g->ey, g->weights, g->shared, g->sum, rows, H, K) && qg_cut(g, 2);
+    g->dump_pending = ok ? lf : NULL;
+    g->dump_x = g->x;
+    g->dump_row = rows - 1;
+    return ok;
+}
+
+/* A decode step's experts with every expert in memory: the shared expert, then each choice's expert straight from
+ * the router's ids on the GPU (q36_expert_*_gq_ids), then the sum. Nothing here waits for the GPU or reads what it
+ * wrote, so a token's layers go to the GPU one after another. Up to 8 rows. A choice the router could not make
+ * (non-finite logits) adds nothing, where qg_route_degrade would also renormalize the others. */
+static int qg_moe_ids(Model *m, Qwen36Graph *g, int il, int rows) {
+    Cfg *c = &m->c;
+    const GqExp *x = &m->gqx[il];
+    int H = c->hidden, I = c->inter, K = c->topk;
+    q36_gq_experts t = {x->hg, x->hu, x->hd, {0}, {0}, {0}};
+    for (int j = 0; j < 8; j++) t.sg[j] = t.su[j] = t.sd[j] = 1.f;   /* qg_resident_open: no scale factors */
+    qg_gguf_experts++;
+    return (c->shared_inter < 1 || qg_shared_gpu(m, g, &g->L[il], rows)) &&
+           q36_expert_gate_up_gq_ids(g->eh, g->post, g->ids, 0, rows * K, g->res[il], (uint64_t)x->stride,
+                                     c->n_experts, rows, H, I, K, &t) &&
+           q36_expert_down_gq_ids(g->ey, g->eh, g->ids, 0, rows * K, g->res[il], (uint64_t)x->stride, c->n_experts,
+                                  rows, H, I, K, &t) &&
+           q36_expert_sum(g->x, g->ey, g->weights, g->shared, g->sum, rows, H, K) && qg_cut(g, 2);
+}
+
 /* Non-owning base pointers or owned small tensor-view descriptors. Never copy
  * Qwen36Graph, whose loader mutexes and lease identities are not copyable. */
 typedef struct {
@@ -1430,7 +1559,32 @@ static int qg_layer_legacy(Model *m, Qwen36Graph *g, int il, int rows, int pos, 
     qg_settle(m, g, 1);
     qg_dump_row(lf, g->projected, rows - 1, m->c.hidden);
     qg_dump_row(lf, g->sum, rows - 1, m->c.hidden);
+    if (g->res && il < m->c.n_layers && g->res[il]) return qg_moe_resident(m, g, il, rows, lf);
     return qg_moe(m, g, il, rows, lf);
+}
+
+/* A decode step's layer with every expert in memory: the trunk and qg_moe_ids, encoded with no wait for the GPU.
+ * No guess of the next layer's experts either: nothing is read ahead. The batch goes to the GPU every few layers,
+ * so it starts while the rest of the token is encoded. A layer dump (DUMP_LAYERS) reads the layer's rows as
+ * qg_layer_legacy writes them: there the waits come back, and the kernels stay the same. */
+static int qg_layer_ids(Model *m, Qwen36Graph *g, int il, int rows, int pos, FILE *lf) {
+    QgTrunk t;
+    if (!qg_trunk_bind(&t, g, &m->c, m->c.is_attn[il], 0, rows, 0)) return 0;
+    int ok = qg_trunk(m, g, &t, il, rows, pos, g->snap_rows, 0);
+    qg_trunk_release(&t);
+    if (ok && lf) {
+        ok = q36_gpu_sync();
+        qg_settle(m, g, ok);
+        qg_dump_row(lf, g->projected, rows - 1, m->c.hidden);
+        qg_dump_row(lf, g->sum, rows - 1, m->c.hidden);
+    }
+    ok = ok && qg_moe_ids(m, g, il, rows);
+    if (ok && lf) {   /* written at the next wait, as qg_moe's */
+        g->dump_pending = lf;
+        g->dump_x = g->x;
+        g->dump_row = rows - 1;
+    }
+    return ok && (il % 4 != 3 || q36_gpu_flush());
 }
 
 #include "qwen36_prefill_stream.h"
@@ -1689,7 +1843,8 @@ static int qg_forward(Model *m, const int *ids, int S, int pos, float *logits, F
     }
     /* The final norm is the CPU engine's double sum of squares. The head
      * runs on the GPU, with ordered sums in exact mode and vector sums in
-     * fast mode. It costs one more wait for the GPU per forward. */
+     * fast mode. It costs one more wait for the GPU per forward (also with every expert in memory, whose decode
+     * keeps these bits). */
     ok = q36_gpu_sync() && ok;
     qg_settle(m, g, ok);
     qas_clear(&g->ahead_advice);

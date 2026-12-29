@@ -207,6 +207,18 @@ int q36_expert_gate_up_gq(q36_tensor *h, q36_tensor *x, q36_tensor *pairs, int f
 int q36_expert_down_gq(q36_tensor *y, q36_tensor *h, q36_tensor *pairs, int first, int n,
                        q36_tensor *const slots[8], int rows, int hidden, int inter, int topk,
                        const q36_gq_experts *t);
+/* Every expert of the layer in memory: experts holds `count` of them, expert e at e * stride (a packed GGUF's slots:
+ * gate | up | down as above), and choice c of [first, first + n) computes expert ids[c] (int32, as
+ * q36_router_select writes them on the GPU; outside [0, count) it writes zeros). No pairs, so the CPU need not see
+ * the router's choice: decode runs a token's layers with no wait between them. Fast mode only (0 in exact mode, with
+ * nothing encoded); t's factors of slot 0 apply to every expert. A choice gets the bits q36_expert_*_gq give a pair
+ * of that expert in fast mode, up to 8 rows. */
+int q36_expert_gate_up_gq_ids(q36_tensor *h, q36_tensor *x, q36_tensor *ids, int first, int n, q36_tensor *experts,
+                              uint64_t stride, int count, int rows, int hidden, int inter, int topk,
+                              const q36_gq_experts *t);
+int q36_expert_down_gq_ids(q36_tensor *y, q36_tensor *h, q36_tensor *ids, int first, int n, q36_tensor *experts,
+                           uint64_t stride, int count, int rows, int hidden, int inter, int topk,
+                           const q36_gq_experts *t);
 
 #ifdef __cplusplus
 }

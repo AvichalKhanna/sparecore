@@ -252,6 +252,9 @@ static int qg_layer_stream(Model *m, Qwen36Graph *g, int il, int rows, int pos, 
 }
 
 static int qg_layer(Model *m, Qwen36Graph *g, int il, int rows, int pos, FILE *lf) {
+    /* every expert in memory: a decode step goes to the GPU whole */
+    if (g->resident && rows == 1 && !g->verify && il < m->c.n_layers && g->res[il])
+        return qg_layer_ids(m, g, il, rows, pos, lf);
     if (g->stream_enabled && (rows > 8 || g->layer_major) && !q36_gpu_is_exact())
         return qg_layer_stream(m, g, il, rows, pos, lf);
     return qg_layer_legacy(m, g, il, rows, pos, lf);

@@ -1551,6 +1551,33 @@ class Qwen36GgufGraphTest(GraphRuns):
         self.assertIn(f"[qwen36-metal] the Metal graph is off: {name} is IQ1_S, a type its kernels do not read (Q8_0, "
                       "Q2_K to Q6_K, IQ2, IQ3, IQ4); the CPU engine runs the model", run["stderr"])
 
+    def test_resident(self):
+        """Every expert in memory, on the packed layout: QWEN36_RESIDENT=1, or a cache the launcher sized for all of
+        them. The experts are read in place, a decode step's layers go to the GPU with no wait between them, and each
+        choice's expert is read from the router's ids on the GPU. The layers, logits and text of the cache's runs, bit
+        for bit, in decode and in a prompt longer than a batch (which then runs batch by batch). Exact mode and the
+        link layout keep the cache, with a line when it was asked for."""
+        self.graph()
+        packed = os.path.join(self.dir, "packed-resident")
+        write_packed_copy(self.snap, packed)
+        line = "[qwen36-metal] every expert in memory"
+        whole = {"QWEN_EXPERT_CACHE_BYTES": str(10 ** 12)}
+        for prompt, n_new, rows in ((PROMPT, 8, {}), (long_text(1300), 3, {"QWEN36_PROMPT_ROWS": "1024"})):
+            cache = self.run_engine(prompt, n_new, {"SNAP": packed}, G_STREAM_CACHE, rows, {"QWEN36_RESIDENT": "0"})
+            self.assert_gguf(cache)
+            self.assertNotIn(line, cache["stderr"])
+            for env in ({"QWEN36_RESIDENT": "1"}, whole):
+                run = self.run_engine(prompt, n_new, {"SNAP": packed}, G_STREAM_CACHE, rows, env)
+                self.assert_gguf(run)
+                self.assertIn(line, run["stderr"])
+                for key in ("layers", "logits", "stdout"):
+                    self.assertEqual(run[key], cache[key], f"{env}: {key}")
+        exact = self.run_engine(PROMPT, 2, EXACT, {"SNAP": packed, "QWEN36_RESIDENT": "1"})
+        self.assertIn("QWEN36_RESIDENT=1 ignored: exact mode", exact["stderr"])
+        self.assertNotIn(line, exact["stderr"])
+        link = self.run_engine(PROMPT, 2, {"QWEN36_RESIDENT": "1"})
+        self.assertIn("QWEN36_RESIDENT=1 ignored: the model is not prepared with its experts packed", link["stderr"])
+
     def test_steps_aside_with_a_line(self):
         """A matrix of a type the graph's kernels do not read: the CPU engine runs the file, as with COLI_METAL=0,
         and a line names the tensor and its type. A dense matrix of Q4_0, and routed experts of IQ1_S."""

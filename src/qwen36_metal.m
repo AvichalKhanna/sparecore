@@ -64,7 +64,8 @@ enum {
     K_GQ_DEQUANT, K_DOT_GQ_EXACT, K_DOT_GQ_VEC, K_DOT_GQ_MM, K_DOT_F32, K_EXPERT_GATE_UP_GQ, K_EXPERT_DOWN_GQ,
     K_EXPERT_GATE_UP_GQ_VEC, K_EXPERT_DOWN_GQ_VEC, K_EXPERT_GATE_UP_GQ_MM, K_EXPERT_DOWN_GQ_MM, K_DOT_GQ_ROW32,
     K_EXPERT_GATE_UP_GQ_VEC32, K_EXPERT_DOWN_GQ_VEC16, K_EXPERT_DOWN_GQ_VEC32, K_EXPERT_GATE_UP_GQ_MM4,
-    K_EXPERT_DOWN_GQ_MM4, K_COUNT
+    K_EXPERT_DOWN_GQ_MM4, K_EXPERT_GATE_UP_GQ_IDS, K_EXPERT_GATE_UP_GQ_IDS32, K_EXPERT_DOWN_GQ_IDS,
+    K_EXPERT_DOWN_GQ_IDS16, K_EXPERT_DOWN_GQ_IDS32, K_COUNT
 };
 static const char *const q36_kernel_names[K_COUNT] = {
     "q36_rmsnorm", "q36_rmsnorm_fast", "q36_dot_i8", "q36_gate", "q36_add",
@@ -91,7 +92,8 @@ static const char *const q36_kernel_names[K_COUNT] = {
     "q36_gq_dequant", "q36_dot_gq_exact", "q36_dot_gq_vec", "q36_dot_gq_mm", "q36_dot_f32", "q36_expert_gate_up_gq",
     "q36_expert_down_gq", "q36_expert_gate_up_gq_vec", "q36_expert_down_gq_vec", "q36_expert_gate_up_gq_mm",
     "q36_expert_down_gq_mm", "q36_dot_gq_row32", "q36_expert_gate_up_gq_vec32", "q36_expert_down_gq_vec16",
-    "q36_expert_down_gq_vec32", "q36_expert_gate_up_gq_mm4", "q36_expert_down_gq_mm4",
+    "q36_expert_down_gq_vec32", "q36_expert_gate_up_gq_mm4", "q36_expert_down_gq_mm4", "q36_expert_gate_up_gq_ids",
+    "q36_expert_gate_up_gq_ids32", "q36_expert_down_gq_ids", "q36_expert_down_gq_ids16", "q36_expert_down_gq_ids32",
 };
 
 static id<MTLDevice> g_device;
@@ -1526,6 +1528,57 @@ static int q36_experts_gq(int kernel, q36_tensor *out, uint64_t out_bytes, q36_t
         }
     }
     return 1;
+}
+
+/* q36_expert_*_gq_ids: the choices [first, first + n) of ids, each expert read at e * stride of the layer's buffer. */
+static int q36_experts_gq_ids(int gate_up, q36_tensor *out, uint64_t out_bytes, q36_tensor *in, uint64_t in_bytes,
+                              q36_tensor *ids, int first, int n, q36_tensor *experts, uint64_t stride, int count,
+                              int rows, int hidden, int inter, int topk, const q36_gq_experts *t) {
+    uint64_t rbg = t ? q36_gq_row_bytes(t->gate, hidden) : 0, rbu = t ? q36_gq_row_bytes(t->up, hidden) : 0;
+    uint64_t rbd = t ? q36_gq_row_bytes(t->down, inter) : 0, choices = (uint64_t)rows * topk;
+    if (g_exact || rows < 1 || topk < 1 || topk > 8 || count < 1 || first < 0 || n < 1 ||
+        (uint64_t)first + n > choices || !rbg || !rbu || !rbd || rbg > UINT32_MAX || rbu > UINT32_MAX ||
+        rbd > UINT32_MAX || (rbg + rbu) * inter + rbd * hidden > stride || stride % 2 || !experts ||
+        experts->offset % 2 || stride > experts->bytes / (uint64_t)count || !q36_fits(out, out_bytes) ||
+        !q36_fits(in, in_bytes) || !q36_fits(ids, choices * 4)) return 0;
+    @autoreleasepool {
+        uint32_t lpr = gate_up ? q36_gq_lanes(t->gate, hidden) : q36_gq_lanes(t->down, inter);
+        if (gate_up && q36_gq_lanes(t->up, hidden) > lpr) lpr = q36_gq_lanes(t->up, hidden);
+        q36_expert_gq_args a = {(uint32_t)hidden, (uint32_t)inter, (uint32_t)topk, (uint32_t)rows, (uint32_t)first,
+                                (uint32_t)n, (uint32_t)t->gate, (uint32_t)t->up, (uint32_t)t->down, (uint32_t)rbg,
+                                (uint32_t)rbu, (uint32_t)rbd, rbg * inter, (rbg + rbu) * inter, {0}, {0}, {0}, lpr};
+        memcpy(a.sg, t->sg, sizeof a.sg);   /* slot 0's factors: every expert's (the caller has no others) */
+        memcpy(a.su, t->su, sizeof a.su);
+        memcpy(a.sd, t->sd, sizeof a.sd);
+        struct { uint64_t stride; uint32_t E, pad; } r = {stride, (uint32_t)count, 0};
+        int kernel = gate_up ? (lpr == 32 ? K_EXPERT_GATE_UP_GQ_IDS32 : K_EXPERT_GATE_UP_GQ_IDS)
+                     : lpr == 32 ? K_EXPERT_DOWN_GQ_IDS32 : lpr == 16 ? K_EXPERT_DOWN_GQ_IDS16 : K_EXPERT_DOWN_GQ_IDS;
+        id<MTLComputeCommandEncoder> e = q36_encoder(kernel);
+        q36_bind(e, in, 0); q36_bind(e, ids, 1); q36_bind(e, out, 2);
+        [e setBytes:&a length:sizeof(a) atIndex:3];
+        q36_bind(e, experts, 4);
+        [e setBytes:&r length:sizeof(r) atIndex:5];
+        [e setBuffer:g_gq_table offset:0 atIndex:12];
+        uint64_t width = gate_up ? (uint64_t)inter : (uint64_t)hidden;
+        q36_groups(e, (width + 32 / lpr - 1) / (32 / lpr), (uint64_t)n);
+    }
+    return 1;
+}
+
+int q36_expert_gate_up_gq_ids(q36_tensor *h, q36_tensor *x, q36_tensor *ids, int first, int n, q36_tensor *experts,
+                              uint64_t stride, int count, int rows, int hidden, int inter, int topk,
+                              const q36_gq_experts *t) {
+    uint64_t choices = (uint64_t)rows * topk;
+    return q36_experts_gq_ids(1, h, choices * inter * F4, x, (uint64_t)rows * hidden * F4, ids, first, n, experts,
+                              stride, count, rows, hidden, inter, topk, t);
+}
+
+int q36_expert_down_gq_ids(q36_tensor *y, q36_tensor *h, q36_tensor *ids, int first, int n, q36_tensor *experts,
+                           uint64_t stride, int count, int rows, int hidden, int inter, int topk,
+                           const q36_gq_experts *t) {
+    uint64_t choices = (uint64_t)rows * topk;
+    return q36_experts_gq_ids(0, y, choices * hidden * F4, h, choices * inter * F4, ids, first, n, experts, stride,
+                              count, rows, hidden, inter, topk, t);
 }
 
 int q36_expert_gate_up_gq(q36_tensor *h, q36_tensor *x, q36_tensor *pairs, int first, int n,

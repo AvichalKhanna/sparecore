@@ -1954,6 +1954,42 @@ static void test_gq_experts(int H, int I, int K, int E, int rows, int tg, int tu
             check_bits(name, F(h1) + (size_t)alone * I, F(h) + (size_t)alone * I, (size_t)I);
             check_bits(name, F(y1) + (size_t)alone * H, F(y) + (size_t)alone * H, (size_t)H);
         }
+        if (!exact && !scaled && rows <= 8) {
+            /* every expert in memory (q36_expert_*_gq_ids): the layer's experts in one buffer, 4 KiB apart as a
+             * packed GGUF holds them, each choice's expert read from ids on the GPU: a pair's bits above */
+            size_t stride = (bytes + 4095) / 4096 * 4096;
+            q36_tensor *all = q36_tensor_new(stride * (size_t)E), *idt = q36_tensor_new((size_t)choices * 4);
+            q36_tensor *h2 = q36_tensor_new((size_t)choices * I * 4), *y2 = q36_tensor_new((size_t)choices * H * 4);
+            float *zero = calloc((size_t)(I > H ? I : H), sizeof(float));
+            int32_t *iv = q36_tensor_data(idt);
+            for (int e = 0; e < E; e++) memcpy((uint8_t *)q36_tensor_data(all) + (size_t)e * stride, B(slot[e]), bytes);
+            for (int p = 0; p < choices; p++) iv[p] = ids[p];
+            q36_gq_experts t1 = {tg, tu, td, {0}, {0}, {0}};
+            for (int j = 0; j < 8; j++) t1.sg[j] = t1.su[j] = t1.sd[j] = 1.f;
+            for (int pass = 0; pass < 2; pass++) {
+                if (pass) iv[0] = -1;                  /* a choice the router could not make: zeros */
+                for (size_t i = 0; i < (size_t)choices * I; i++) F(h2)[i] = NAN;
+                for (size_t i = 0; i < (size_t)choices * H; i++) F(y2)[i] = NAN;
+                int ok2 = q36_expert_gate_up_gq_ids(h2, x, idt, 0, choices, all, stride, E, rows, H, I, K, &t1) &&
+                          q36_expert_down_gq_ids(y2, h2, idt, 0, choices, all, stride, E, rows, H, I, K, &t1);
+                sync_or_die();
+                snprintf(name, sizeof name, "gguf experts %s|%s|%s rows=%d ids%s", gq_type_name(tg), gq_type_name(tu),
+                         gq_type_name(td), rows, pass ? " (id -1)" : "");
+                if (!ok2) { printf("%-34s FAIL  refused\n", name); g_failures++; }
+                size_t skip = pass ? 1 : 0;   /* the -1 choice is checked apart */
+                check_bits(name, F(h2) + skip * I, F(h) + skip * I, (size_t)(choices - (int)skip) * I);
+                check_bits(name, F(y2) + skip * H, F(y) + skip * H, (size_t)(choices - (int)skip) * H);
+                if (pass) { check_bits(name, F(h2), zero, (size_t)I); check_bits(name, F(y2), zero, (size_t)H); }
+            }
+            test_set_exact(1);
+            if (q36_expert_gate_up_gq_ids(h2, x, idt, 0, choices, all, stride, E, rows, H, I, K, &t1)) {
+                printf("%-34s FAIL  exact mode took the ids kernel\n", "gguf experts ids");
+                g_failures++;
+            }
+            test_set_exact(0);
+            free(zero);
+            q36_tensor_free(all); q36_tensor_free(idt); q36_tensor_free(h2); q36_tensor_free(y2);
+        }
     }
     test_set_exact(saved);
     free(rh); free(hm); free(ry); free(ym); free(cy); free(gr); free(ur); free(dr); free(ids); free(experts);
@@ -2180,6 +2216,8 @@ int main(void) {
     /* last, so that the checks above keep their random inputs */
     test_gq_experts(2048, 512, 8, 40, 1, GQ_Q4_K, GQ_Q4_K, GQ_Q6_K, 1);   /* the 35B's last layers, decode: 32 lanes */
     test_gq_experts(2048, 512, 8, 40, 1, GQ_IQ2_XS, GQ_IQ2_XS, GQ_IQ3_XXS, 0);   /* UD-Q2_K_XL's layers, decode */
+    test_gq_experts(2048, 768, 8, 24, 1, GQ_IQ4_XS, GQ_IQ4_XS, GQ_IQ4_XS, 0);   /* Qwen3-Coder-30B's, decode */
+    test_gq_experts(256, 256, 4, 6, 3, GQ_IQ4_XS, GQ_Q8_0, GQ_IQ4_XS, 0);       /* three rows (a verify) */
     test_gq_experts(2048, 512, 8, 8, 40, GQ_IQ2_XS, GQ_IQ2_XS, GQ_IQ3_XXS, 0);   /* and a prompt batch */
     test_gq_experts(256, 256, 4, 4, 44, GQ_Q2_K, GQ_IQ3_S, GQ_Q3_K, 1);
     test_gq_experts(256, 256, 4, 4, 3, GQ_IQ2_XXS, GQ_IQ2_S, GQ_IQ3_S, 1);
