@@ -37,7 +37,8 @@ ENGINE_ARCHES = ("qwen35moe", "qwen3moe", "qwen3next", "qwen35", "qwen3", "flint
 
 class Plan(dict):
     """ok, problems (why it will not run), warnings, env (settings for the engine), cache_gb, slots, gpu,
-    short (memory is so low that closing other programs would help)"""
+    short (memory is so low that closing other programs would help), machine (what this PC has free and where the
+    model's parts go, for the lines at start)"""
 
 
 def facts_of(reader):
@@ -98,11 +99,13 @@ def make_plan(facts, snap, use_gpu=True, backends=("cuda",), igpu=False):
     moe = facts["experts"] > 0 and facts["expert_bytes"] > 0
 
     vram, shared, metal = 0.0, False, False   # shared: the GPU's memory is the computer's RAM
+    used = None                                # the GPU the plan uses
     nvidia = [g for g in snap["gpus"] if g.get("api", "cuda") == "cuda"]
     vulkan = [g for g in snap["gpus"] if g.get("api") == "vulkan"]
     cards = [(i, g) for i, g in enumerate(nvidia) if g["compute"] >= MIN_COMPUTE]
     if use_gpu and any(g.get("api") == "metal" for g in snap["gpus"]):
         metal = shared = facts["arch"] in METAL_ARCHES and moe
+        used = next(g for g in snap["gpus"] if g.get("api") == "metal") if metal else None
         if not metal:
             warnings.append("this model family does not run on the Mac's GPU yet")
     elif use_gpu and cards:
@@ -113,8 +116,10 @@ def make_plan(facts, snap, use_gpu=True, backends=("cuda",), igpu=False):
             vram = 0.0
         elif index:
             env.update(COLI_GPUS=str(index), CUDA_DEVICE_ORDER="PCI_BUS_ID")   # nvidia-smi's numbering
+        used = card if vram else None
     elif use_gpu and vulkan:
         vram, shared = _vulkan(facts, vulkan, igpu, env, warnings)
+        used = next((g for g in vulkan if g.get("id") == env.get("COLI_VK_DEV")), None)
     elif use_gpu:
         warnings.append("the NVIDIA card is older than the GTX 16 series, so it is not used" if nvidia
                         else "no NVIDIA card found" if tuple(backends) == ("cuda",)
@@ -166,5 +171,13 @@ def make_plan(facts, snap, use_gpu=True, backends=("cuda",), igpu=False):
                         "If the model stops, close programs, or free space on the drive that holds the page file")
     if snap["power"]["on_battery"]:
         warnings.append("on battery: plug in for full speed")
+    experts = facts["expert_bytes"] / GB if moe else 0.0
+    on_card = max(0.0, vram * GIB / GB - dense) if vram and on_gpu else 0.0   # experts in the card's own memory
+    # in GB of 10^9 bytes, as the rest of the plan; the lines at start show them as the system does (cli.where_it_goes)
+    machine = {"ram_free_gb": free, "ram_total_gb": total, "shared": shared,
+               "gpu": used and {"name": used["name"], "free_gb": used.get("free", 0) / GB, "total_gb": used.get("total", 0) / GB},
+               "model_gb": dense + embed + experts, "dense_gb": dense, "experts_gb": experts,
+               "dense_on_gpu": on_gpu or metal, "experts_on_card_gb": min(on_card, experts),
+               "experts_from_ssd_gb": max(0.0, experts - cache - on_card)}
     return Plan(ok=not problems, problems=problems, warnings=warnings, env=env, cache_gb=round(cache, 2),
-                slots=slots, gpu=gpu, need_ram_gb=round(need, 2), vram_gb=vram, short=short)
+                slots=slots, gpu=gpu, need_ram_gb=round(need, 2), vram_gb=vram, short=short, machine=machine)

@@ -133,6 +133,22 @@ class OtherGpus(unittest.TestCase):
         self.assertIn("CUDA_EXPERT_GB", plan["env"])
         self.assertNotIn("COLI_VULKAN", plan["env"])
 
+    def test_lines_at_start(self):
+        """What is free, and where the model goes: the whole model in a 24 GB Mac's memory, and on a 4 GB card the
+        GPU, RAM and SSD each with their part, in GB as the system counts them."""
+        mac = (24, {"api": "metal", "integrated": True})
+        whole = cli.where_it_goes(self.plan(mac, free=20 * GIB / GB, model="qwen3-coder", backends=("metal",)))
+        self.assertIn("RAM 20.0 GB free of", whole[0])
+        self.assertIn("the same memory as the RAM", whole[0])
+        self.assertIn("(all of it)", whole[1])
+        self.assertIn("from the SSD: nothing", whole[1])
+        tight = cli.where_it_goes(planner.make_plan(FACTS["qwen3.6"], pc(3), backends=("cuda",)))
+        self.assertIn("free of 4.0 GB", tight[0])
+        self.assertIn("on the GPU:", tight[1])
+        self.assertIn("in RAM:", tight[1])
+        self.assertIn("read when a word needs them", tight[1])
+        self.assertEqual(cli.where_it_goes({}), [])
+
     def test_mac(self):
         mac = (12, {"api": "metal", "integrated": True})
         plan = self.plan(mac, free=12, backends=("metal",))

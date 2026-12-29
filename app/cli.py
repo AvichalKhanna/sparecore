@@ -405,15 +405,44 @@ def plan_start(args):
     plan = check_fit(facts, args)
     name = info.get("name") or folder.name
     say(f"Starting {name} ({info.get('status', 'experimental')}).")
-    if plan["slots"]:
-        say(f"  RAM: about {plan['cache_gb']} GB of experts ({plan['slots']} a layer). "
-            + (f"GPU: up to {plan['vram_gb']} GB." if plan["vram_gb"] else "GPU: used, in the same RAM." if plan["gpu"]
-               else "GPU: not used."))
+    for line in where_it_goes(plan):
+        say("  " + line)
     for w in plan["warnings"] + ([] if plan["ok"] else plan["problems"]):
         say(f"  Note: {w}.")
     if folder.parent == models_dir() and not args.dry_run:
         set_config(last=folder.name)
     return folder, name, engine, plan
+
+
+def where_it_goes(plan):
+    """Two lines: what this PC has free now, and where the model's parts go (GPU, RAM, SSD). In GB as Windows and
+    macOS count memory (2^30 bytes), so a 24 GB Mac reads 24.0."""
+    m = plan.get("machine")
+    if not m:
+        return []
+
+    def g(n):
+        return f"{n * GB / 2 ** 30:.1f} GB"
+    card = m["gpu"]
+    gpu = ("GPU: not used" if not card else f"GPU {card['name']}: the same memory as the RAM" if m["shared"]
+           else f"GPU {card['name']}: {g(card['free_gb'])} free of {g(card['total_gb'])}")
+    lines = [f"This computer: RAM {g(m['ram_free_gb'])} free of {g(m['ram_total_gb'])} | {gpu}"]
+    parts, ssd = [], m["experts_from_ssd_gb"]
+    if m["shared"]:
+        parts.append(f"in memory, for the GPU: {g(m['dense_gb'] + plan['cache_gb'])}" + (
+            " (all of it)" if ssd < 0.05 else f" (the dense part and {plan['slots']} experts a layer)"))
+    else:
+        if plan["vram_gb"]:
+            on = (["the dense part"] if m["dense_on_gpu"] else []) + (
+                [f"{g(m['experts_on_card_gb'])} of experts"] if m["experts_on_card_gb"] >= 0.05 else [])
+            parts.append(f"on the GPU: {g(plan['vram_gb'] * 2 ** 30 / GB)} ({' and '.join(on) or 'experts'})")
+        ram = plan["cache_gb"] + (0 if m["dense_on_gpu"] else m["dense_gb"])
+        if ram:
+            parts.append(f"in RAM: {g(ram)}" + (f" ({plan['slots']} experts a layer)" if plan["slots"] else ""))
+    parts.append(f"from the SSD: {g(ssd)} of experts, read when a word needs them" if ssd >= 0.05
+                 else "from the SSD: nothing, once it has loaded")
+    lines.append(f"Model {g(m['model_gb'])}: " + " | ".join(parts))
+    return lines
 
 
 def run(args):
