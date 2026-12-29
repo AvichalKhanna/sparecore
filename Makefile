@@ -108,12 +108,13 @@ $(OBJ)/test_aio_posix: tests/test_aio_posix.c src/mine_aio.h
 	$(CC) -O2 $(WARN) $< -o $@ -pthread
 
 # the Metal decoders' arithmetic against the processor's, on any computer
+# (-fsigned-char: char is signed in Metal, and unsigned on Linux for ARM)
 test-metal-decoders: $(OBJ)/test_metal_decoders
 	$(OBJ)/test_metal_decoders
 $(OBJ)/test_metal_decoders: tests/test_metal_decoders.cpp tests/metal_decoders_ref.c tests/metal_decoders.py src/metal/qwen36.metal src/ggml_quants.h
 	$(PYTHON) tests/metal_decoders.py $(OBJ)/metal_decoders.inc
 	$(CC) -w -O2 -c tests/metal_decoders_ref.c -o $(OBJ)/metal_decoders_ref.o
-	$(CXX) -w -std=c++20 -O2 -ffp-contract=off -DMETAL_DECODERS='"$(abspath $(OBJ))/metal_decoders.inc"' tests/test_metal_decoders.cpp $(OBJ)/metal_decoders_ref.o -o $@ -lm
+	$(CXX) -w -std=c++20 -O2 -ffp-contract=off -fsigned-char -DMETAL_DECODERS='"$(abspath $(OBJ))/metal_decoders.inc"' tests/test_metal_decoders.cpp $(OBJ)/metal_decoders_ref.o -o $@ -lm
 # the Metal kernels on this Mac's GPU
 test-metal-kernels: $(OBJ)/test_qwen36_kernels
 	$(OBJ)/test_qwen36_kernels
