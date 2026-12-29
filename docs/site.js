@@ -42,16 +42,46 @@
     if (box.showModal && !box.open) box.showModal();
   }
   all(".js-download").forEach(function (a) {
-    a.addEventListener("click", function () { thanks("Your download is starting", "Unpack the zip, open a terminal in that folder, and run:", ".\\sparecore chat qwen3.6"); });
+    a.addEventListener("click", function () { if (a.getAttribute("href").charAt(0) === "#") return; thanks("Your download is starting", "Unpack the zip, open a terminal in that folder, and run:", ".\\sparecore chat qwen3.6"); });
   });
   all(".js-copy").forEach(function (b) {
+    var label = b.textContent;
     b.addEventListener("click", function () {
-      var code = one("code", b.parentElement);
-      function done() { b.textContent = "Copied"; setTimeout(function () { b.textContent = "Copy"; }, 2000); thanks("Copied", b.parentElement.getAttribute("data-next") || "Paste it into PowerShell. When it has finished, open a new terminal and run:", "sparecore chat qwen3.6"); }
-      function select() { getSelection().selectAllChildren(code); b.textContent = "Ctrl+C"; setTimeout(function () { b.textContent = "Copy"; }, 3000); }
-      if (navigator.clipboard) navigator.clipboard.writeText(code.textContent).then(done, select); else select();
+      var code = one("code", b.parentElement), text = b.getAttribute("data-copy") || code.textContent;
+      var pick = b.closest("[data-next]");
+      var next = pick ? pick.getAttribute("data-next") : "Paste it into PowerShell. When it has finished, open a new terminal and run:";
+      function done() { b.textContent = "Copied"; setTimeout(function () { b.textContent = label; }, 2000); thanks("Copied", next, "sparecore chat qwen3.6"); }
+      function select() { var c = code || one("code", b.closest(".pick")); getSelection().selectAllChildren(c); b.textContent = "Ctrl+C"; setTimeout(function () { b.textContent = label; }, 3000); }
+      if (navigator.clipboard) navigator.clipboard.writeText(text).then(done, select); else select();
     });
   });
+
+  /* Windows, macOS or Linux: every picker shows the same one, the visitor's own to begin with */
+  var navget = one("#navget"), ZIP = navget.getAttribute("href");
+  function pickOS(os) {
+    all(".os [data-os]").forEach(function (t) { t.setAttribute("aria-selected", t.getAttribute("data-os") === os ? "true" : "false"); t.tabIndex = t.getAttribute("data-os") === os ? 0 : -1; });
+    all(".pick").forEach(function (p) { p.hidden = p.getAttribute("data-os") !== os; });
+    navget.setAttribute("href", os === "win" ? ZIP : "#top");
+    navget.textContent = os === "win" ? "Download" : "Install";
+  }
+  all(".os [data-os]").forEach(function (t) {
+    t.addEventListener("click", function () { pickOS(t.getAttribute("data-os")); });
+    t.addEventListener("keydown", function (e) {
+      var tabs = all("[data-os]", t.parentElement), i = tabs.indexOf(t);
+      if (e.key !== "ArrowRight" && e.key !== "ArrowLeft") return;
+      var n = tabs[(i + (e.key === "ArrowRight" ? 1 : tabs.length - 1)) % tabs.length];
+      pickOS(n.getAttribute("data-os")); n.focus(); e.preventDefault();
+    });
+  });
+  (function () {
+    var asked = location.search.match(/[?&]os=(win|mac|linux)\b/);
+    if (asked) return pickOS(asked[1]);
+    var ua = navigator.userAgent, plat = (navigator.userAgentData && navigator.userAgentData.platform) || navigator.platform || "";
+    if (/Mac/i.test(plat) && !/iPhone|iPad/.test(ua)) pickOS("mac");
+    else if ((/Linux|CrOS|X11/i.test(plat + " " + ua)) && !/Android/i.test(ua)) pickOS("linux");
+    else pickOS("win");
+  })();
+  setTimeout(function () { all(".os").forEach(function (o) { o.classList.add("ready"); }); }, 60);   /* no fade for the first pick */
   all(".js-close").forEach(function (b) { b.addEventListener("click", function () { box.close(); }); });
   box.addEventListener("click", function (e) { if (e.target === box) box.close(); });
 

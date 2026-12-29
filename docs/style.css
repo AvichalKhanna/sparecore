@@ -27,6 +27,7 @@ code { font-family: ui-monospace, "Cascadia Code", Consolas, monospace; font-siz
 :root[data-theme="dark"] dialog { border: 1px solid var(--line); } :root[data-theme="dark"] dialog::backdrop { background: rgba(0,0,0,.66); }
 .btn { display: inline-flex; align-items: center; justify-content: center; gap: 9px; height: 54px; padding: 0 30px; border-radius: 13px; background: var(--ink); color: var(--on); font-weight: 500; font-size: 17px; white-space: nowrap; transition: background .2s; }
 .btn:hover { background: var(--hover); text-decoration: none; }
+button.btn { border: 0; font-family: inherit; cursor: pointer; }
 .btn.small { color: var(--on); height: 40px; padding: 0 18px; font-size: 15px; border-radius: 10px; }
 .link { border: 0; background: none; padding: 0; font: inherit; color: var(--deep); cursor: pointer; } .link:hover { text-decoration: underline; text-underline-offset: 3px; }
 .small { font-size: 15px; color: var(--text); }
@@ -41,6 +42,15 @@ h1 { font-size: clamp(36px, 5.6vw, 66px); letter-spacing: -.045em; line-height: 
 .cmd code { padding: 14px 6px 14px 20px; line-height: 1.6; word-break: break-all; }
 .cmd button { flex: none; border: 0; background: none; min-width: 80px; font: 500 15px Geist, "Segoe UI", sans-serif; color: var(--deep); cursor: pointer; } .cmd button:hover { background: var(--press); } .cmd button:focus-visible { outline-offset: -4px; }
 .hero .small { margin-top: 24px; }
+/* Windows, macOS, Linux: the visitor's own is picked for them */
+.os { display: inline-flex; gap: 4px; padding: 4px; margin-bottom: 22px; border: 1px solid var(--line); border-radius: 12px; background: var(--soft); }
+.os button { border: 0; background: none; padding: 7px 20px; border-radius: 9px; font: 500 15px Geist, "Segoe UI", sans-serif; color: var(--text); cursor: pointer; }
+.os.ready button { transition: color .2s, background .2s; }
+.os button:hover { color: var(--ink); } .os button:focus-visible { outline-offset: 0; }
+.os button[aria-selected="true"] { background: var(--bg); color: var(--ink); box-shadow: 0 1px 3px rgba(0,0,0,.12); }
+:root[data-theme="dark"] .os button[aria-selected="true"] { background: #2a2b30; box-shadow: none; }
+.pick { display: flex; flex-direction: column; align-items: center; } .pick[hidden] { display: none; }
+.pick .small { margin-top: 16px; } .hero .free { margin-top: 6px; }
 /* the half globe sits behind the words, faintest where they are */
 #globe { position: absolute; inset: 0; width: 100%; height: 100%; opacity: .62; -webkit-mask-image: radial-gradient(ellipse 46% 52% at 50% 46%, rgba(0,0,0,.24) 62%, #000 100%); mask-image: radial-gradient(ellipse 46% 52% at 50% 46%, rgba(0,0,0,.24) 62%, #000 100%); }
 .three i { width: 11px; height: 11px; border-radius: 50%; } .gpu { background: var(--gpu); } .ram { background: var(--ram); } .ssd { background: var(--ssd); }
@@ -79,7 +89,7 @@ dialog h2 { font-size: 27px; margin-top: 14px; } dialog p { text-wrap: balance; 
 section:focus { outline: none; }
 /* short laptop windows: the first two screens each still fit in one */
 @media (max-height: 800px) and (min-width: 861px) {
-  .hero { min-height: calc(100vh - 76px); min-height: calc(100svh - 76px); padding: 16px 0 84px; } h1 { font-size: 52px; } .hero .lead { margin-top: 18px; font-size: 19px; } .hero .get { margin-top: 28px; } .hero .or { margin: 14px 0 8px; } .hero .small { margin-top: 14px; } .hero .btn { height: 50px; } .cmd code { padding-top: 11px; padding-bottom: 11px; } .cue { bottom: 12px; }
+  .hero { min-height: calc(100vh - 76px); min-height: calc(100svh - 76px); padding: 16px 0 84px; } h1 { font-size: 52px; } .hero .lead { margin-top: 18px; font-size: 19px; } .hero .get { margin-top: 28px; } .hero .or { margin: 14px 0 8px; } .hero .small { margin-top: 14px; } .hero .pick .small { margin-top: 12px; } .hero .free { margin-top: 4px; } .os { margin-bottom: 16px; } .hero .btn { height: 50px; } .cmd code { padding-top: 11px; padding-bottom: 11px; } .cue { bottom: 12px; }
   .show h2 { font-size: 36px; } .show .sub { margin: 10px auto 0; font-size: 17px; line-height: 1.5; max-width: 800px; } .panes { margin-top: 24px; } .pane { padding: 19px 25px 16px; } .us { padding: 18px 24px 15px; }
   .ask-line { margin: 6px 0 10px; padding: 5px 14px; font-size: 15px; } .answer { font-size: 15px; line-height: 1.55; } .pane footer { padding-top: 10px; font-size: 15px; } .pane footer b { font-size: 26px; }
   .why { margin-top: 40px; } .why { row-gap: 34px; } .faq { margin-top: 20px; } summary { padding: 17px 0; font-size: 18px; }
