@@ -139,7 +139,10 @@ class OtherGpus(unittest.TestCase):
         self.assertNotIn("COLI_METAL", plan["env"])
         dense = FACTS["qwen3.6"]["dense_bytes"] / GB
         self.assertLessEqual(plan["cache_gb"] + dense + planner.ENGINE_GB, 12 - planner.RESERVE_GB + 0.01)   # one memory
-        for other in (self.plan(mac, backends=("metal",), use_gpu=False), self.plan(mac, model="qwen3-coder", backends=("metal",))):
+        coder = self.plan(mac, free=12, model="qwen3-coder", backends=("metal",))   # Qwen3 (qwen3moe) runs on Metal too
+        self.assertTrue(coder["gpu"])
+        self.assertNotIn("COLI_METAL", coder["env"])
+        for other in (self.plan(mac, backends=("metal",), use_gpu=False), self.plan(mac, model="qwen3-0.6b", backends=("metal",))):
             self.assertEqual(other["env"]["COLI_METAL"], "0")
             self.assertFalse(other["gpu"])
 

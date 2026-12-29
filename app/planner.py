@@ -30,7 +30,7 @@ VRAM_LEAST_GIB = 0.8      # below this the GPU is not worth starting
 MIN_COMPUTE = 7.5         # GTX 16 series; the shipped GPU code has nothing older
 VULKAN_KEPT_GIB = 1.3     # of a Vulkan card's free memory: the engine keeps 1 GiB back itself, and the conversation
 INTEL = 0x8086            # its PCI vendor number
-METAL_ARCHES = ("qwen35moe", "qwen3next")   # what the Metal engine runs; the others use the processor on a Mac
+METAL_ARCHES = ("qwen35moe", "qwen3next", "qwen3moe")   # what the Metal engine runs; the others use the processor on a Mac
 
 ENGINE_ARCHES = ("qwen35moe", "qwen3moe", "qwen3next", "qwen35", "qwen3", "flint", "muse-spark", "lfm3")
 

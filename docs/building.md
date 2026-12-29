@@ -31,7 +31,7 @@ What has been tested, all on small models made for the tests:
 - **Linux:** the processor, Vulkan on a software device, and CUDA on a GTX 1650 (under WSL).
 - **Vulkan on Windows:** a GTX 1650 and an integrated AMD Radeon.
 - **Intel graphics:** not tested on real hardware yet.
-- **Metal:** not tested on real hardware yet. It runs Qwen3.6, Qwen3.5 and Qwen3-Next models; others use the processor.
+- **Metal:** not tested on real hardware yet. It runs Qwen3.6, Qwen3.5, Qwen3-Next and Qwen3 (such as Qwen3-Coder-30B) models; others use the processor.
 
 Graphics built into the processor are left off, because they are often no faster than the processor itself.
 `--igpu` turns them on.

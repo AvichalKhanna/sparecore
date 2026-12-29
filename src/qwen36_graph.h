@@ -390,7 +390,8 @@ static int qg_rows(Model *m, int R) {
     int p0 = c->q_heads * c->q_head_dim > c->dn_conv_dim ? c->q_heads * c->q_head_dim : c->dn_conv_dim;
     int kvw = c->kv_heads * c->head_dim, p1 = kvw > dw ? kvw : dw;
     size_t F = sizeof(float);
-#define QG_NEW(field, count) do { if (!(g->field = q36_tensor_new((size_t)(count) * F))) goto failed; } while (0)
+/* at least one float: Qwen3 has no DeltaNet layers and no shared expert, whose widths are then 0 */
+#define QG_NEW(field, count) do { size_t n_ = (size_t)(count); if (!(g->field = q36_tensor_new((n_ ? n_ : 1) * F))) goto failed; } while (0)
     QG_NEW(x, R * H); QG_NEW(normal, R * H); QG_NEW(projected, R * H); QG_NEW(sum, R * H); QG_NEW(post, R * H);
     QG_NEW(p0, R * p0); QG_NEW(p1, R * p1); QG_NEW(p2, R * kvw); QG_NEW(key, R * kvw);
     QG_NEW(query, R * wide); QG_NEW(gate, R * wide); QG_NEW(core, R * wide); QG_NEW(normout, R * wide);
@@ -402,6 +403,8 @@ static int qg_rows(Model *m, int R) {
     QG_NEW(ids, R * K); QG_NEW(weights, R * K);
     QG_NEW(sg, R * c->shared_inter); QG_NEW(su, R * c->shared_inter); QG_NEW(sh, R * c->shared_inter);
     QG_NEW(shared, R * H); QG_NEW(scalar, R);
+    /* without a shared expert its output stays zero, and q36_expert_sum adds nothing */
+    if (c->shared_inter < 1) memset(q36_tensor_data(g->shared), 0, (size_t)R * H * F);
     QG_NEW(pairs, R * K);                       /* uint32, as wide as a float */
     QG_NEW(eh, R * K * c->inter); QG_NEW(ey, R * K * H);
     if (m->mtp) QG_NEW(mtp_in, R * 2 * H);
@@ -454,7 +457,7 @@ static int qg_create(Model *m) {
     Cfg *c = &m->c;
     int H = c->hidden, K = c->topk;
     if (!m->global_cache || K > 8 || c->n_experts > 256 || c->head_dim > 256 || c->dn_kdim > 128 ||
-        H % 64 || c->inter % 64 || c->shared_inter < 1) {
+        H % 64 || c->inter % 64) {
         fprintf(stderr, "[qwen36-metal] geometry outside the Metal graph (top-k<=8, experts<=256, "
                         "head_dim<=256, kdim<=128, hidden/inter multiples of 64, global expert cache)\n");
         return 0;
@@ -524,11 +527,12 @@ static int qg_create(Model *m) {
             L->ring = q36_tensor_new((size_t)c->dn_conv_dim * (c->dn_convk - 1) * sizeof(float));
             if (!L->a || !L->b || !L->conv || !L->alog || !L->dt || !L->norm || !L->state || !L->ring) goto failed;
         }
-        if (!qg_dense(g, &l->gate, &L->router) || !qg_dense(g, &l->sh_g, &L->sh_g) ||
-            !qg_dense(g, &l->sh_u, &L->sh_u) || !qg_dense(g, &l->sh_d, &L->sh_d)) goto failed;
+        if (!qg_dense(g, &l->gate, &L->router)) goto failed;
+        if (c->shared_inter > 0 && (!qg_dense(g, &l->sh_g, &L->sh_g) || !qg_dense(g, &l->sh_u, &L->sh_u) ||
+                                    !qg_dense(g, &l->sh_d, &L->sh_d))) goto failed;
         L->bias = c->has_bias && l->gate_bias ? qg_upload(l->gate_bias, (size_t)c->n_experts)
                                               : q36_tensor_new((size_t)c->n_experts * sizeof(float));
-        L->sh_gate = qg_upload(l->sh_gate, (size_t)H);
+        L->sh_gate = c->shared_inter > 0 && l->sh_gate ? qg_upload(l->sh_gate, (size_t)H) : NULL;
         if (!L->bias) goto failed;
         /* Without canonical.qc the matrices were copied: the CPU's copies go, so the
          * dense weights are in memory once (a graph that fails stops the start, and
@@ -1077,7 +1081,7 @@ static int qg_moe(Model *m, Qwen36Graph *g, int il, int rows, FILE *lf) {
     if (!qsl_start(&g->loader, keys, (unsigned)ng)) return 0;
     qg_advise(m, il, experts, ng, ng + K < ne ? ng + K : ne);
     /* The shared expert runs on the GPU while the worker reads from disk. */
-    int ok = qg_shared_gpu(m, g, L, rows) && qg_cut(g, 3) && q36_gpu_flush();
+    int ok = (c->shared_inter < 1 || qg_shared_gpu(m, g, L, rows)) && qg_cut(g, 3) && q36_gpu_flush();
     if (rows == g->verify && ng == ne) {
         if (rows > 1) q36_gpu_keepalive(0.25);
         ok = ok && qg_moe_verify(m, g, il, rows, ne, experts, first, pairs);
@@ -1286,6 +1290,8 @@ static int qg_trunk(Model *m, Qwen36Graph *g, QgTrunk *t, int il, int rows, int 
                    snap, g_dn_tiled, g_ssm_a_direct};
     int ok = q36_rmsnorm(t->normal, t->x, L->in_ln, rows, H, c->eps, 0), width;
     const QgDense *wo;
+    q36_tensor *attn_out = t->tmp;
+    const int gated = c->q_head_dim > c->head_dim;   /* Qwen3.5/3.6: q carries the output gate's half */
     if (c->is_attn[il]) {
         width = c->q_heads * c->head_dim;
         /* The gate half of q is read only after the attention: the CPU computes it while the GPU
@@ -1311,7 +1317,8 @@ static int qg_trunk(Model *m, Qwen36Graph *g, QgTrunk *t, int il, int rows, int 
         ok = ok && q36_attn(t->core, t->query, L->kc, L->vc, g->scores, &sa) &&
              (!cpu || qg_cpu_gate(g, t->gate, t->normal, &L->q, rows, c->head_dim, c->q_head_dim, mark)) &&
              (!amark || qg_cpu_attention(g, L, t, &s, rows - arows, amark)) &&
-             q36_gate(t->tmp, t->core, t->gate, rows * width, 0);
+             (!gated || q36_gate(t->tmp, t->core, t->gate, rows * width, 0));
+        if (!gated) attn_out = t->core;   /* Qwen3: no output gate, the heads' output goes on as it is */
         wo = &L->o;
     } else {
         width = c->dn_vheads * c->dn_vdim;
@@ -1331,7 +1338,7 @@ static int qg_trunk(Model *m, Qwen36Graph *g, QgTrunk *t, int il, int rows, int 
         wo = &L->out;
     }
     int groups = c->n_group > 1 ? c->n_group : 1;
-    ok = ok && qg_out(g, t->projected, t->tmp, wo, rows) && qg_cut(g, c->is_attn[il] ? 1 : 0) &&
+    ok = ok && qg_out(g, t->projected, attn_out, wo, rows) && qg_cut(g, c->is_attn[il] ? 1 : 0) &&
          q36_add(t->sum, t->projected, t->x, rows * H) &&
          q36_rmsnorm(t->post, t->sum, L->post_ln, rows, H, c->eps, 0);
     /* Decode: the next layer's router on this layer's residual guesses the

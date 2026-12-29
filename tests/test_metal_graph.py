@@ -376,12 +376,13 @@ def write_gguf(path, metadata, tensors):
             f.write(data + b"\0" * (-len(data) % 32))
 
 
-def write_gguf_fixture(snap, types=None, bias=None, scales=G_SCALES, tokenizer=False):
+def write_gguf_fixture(snap, types=None, bias=None, scales=G_SCALES, tokenizer=False, qwen3=False):
     """model.gguf, gguf.json naming it and tokenizer.json, as `coli import --mode link` makes a model directory.
     As llama.cpp writes them, the norms are full gamma (1 + w), A_log is A = -exp(A_log), and the DeltaNet value
     heads are in the file's (tiled) order; a random model, so nothing has to be permuted. A few matrices have a
     ".scale" (G_SCALES). types: a matrix's type by name, over gguf_type's. bias: a router bias by layer and expert
-    (G_ROUTE), else none."""
+    (G_ROUTE), else none. qwen3: a qwen3moe file instead (Qwen3-30B-A3B, Qwen3-Coder-30B-A3B): every layer attends,
+    q without the output gate's half, no shared expert, the rotary over the whole head."""
     rng = random.Random(2)
     tensors = []
 
@@ -410,11 +411,11 @@ def write_gguf_fixture(snap, types=None, bias=None, scales=G_SCALES, tokenizer=F
     for i in range(LAYERS):
         p = f"blk.{i}."
         norm(p + "attn_norm.weight", HIDDEN)
-        norm(p + "post_attention_norm.weight", HIDDEN)
-        if i % 4 == 3:
+        norm(p + ("ffn_norm.weight" if qwen3 else "post_attention_norm.weight"), HIDDEN)   # llama.cpp's qwen3moe name
+        if qwen3 or i % 4 == 3:
             norm(p + "attn_q_norm.weight", HEAD_DIM)
             norm(p + "attn_k_norm.weight", HEAD_DIM)
-            matrix(p + "attn_q.weight", [HIDDEN, Q_HEADS * HEAD_DIM * 2], HIDDEN ** -0.5)
+            matrix(p + "attn_q.weight", [HIDDEN, Q_HEADS * HEAD_DIM * (1 if qwen3 else 2)], HIDDEN ** -0.5)
             matrix(p + "attn_k.weight", [HIDDEN, KV_HEADS * HEAD_DIM], HIDDEN ** -0.5)
             matrix(p + "attn_v.weight", [HIDDEN, KV_HEADS * HEAD_DIM], HIDDEN ** -0.5)
             matrix(p + "attn_output.weight", [Q_HEADS * HEAD_DIM, HIDDEN], (Q_HEADS * HEAD_DIM) ** -0.5)
@@ -432,12 +433,27 @@ def write_gguf_fixture(snap, types=None, bias=None, scales=G_SCALES, tokenizer=F
         matrix(p + "ffn_gate_inp.weight", [HIDDEN, EXPERTS], 3 * HIDDEN ** -0.5)
         if bias:   # in every layer: the loader looks for layer 0's
             vector(p + "exp_probs_b.bias", [bias.get(i, {}).get(e, 0.0) for e in range(EXPERTS)])
-        matrix(p + "ffn_gate_shexp.weight", [HIDDEN, SHARED], HIDDEN ** -0.5)
-        matrix(p + "ffn_up_shexp.weight", [HIDDEN, SHARED], HIDDEN ** -0.5)
-        matrix(p + "ffn_down_shexp.weight", [SHARED, HIDDEN], SHARED ** -0.5)
-        tensors.append((p + "ffn_gate_inp_shexp.weight", [HIDDEN], 0, floats(HIDDEN, HIDDEN ** -0.5)))
+        if not qwen3:
+            matrix(p + "ffn_gate_shexp.weight", [HIDDEN, SHARED], HIDDEN ** -0.5)
+            matrix(p + "ffn_up_shexp.weight", [HIDDEN, SHARED], HIDDEN ** -0.5)
+            matrix(p + "ffn_down_shexp.weight", [SHARED, HIDDEN], SHARED ** -0.5)
+            tensors.append((p + "ffn_gate_inp_shexp.weight", [HIDDEN], 0, floats(HIDDEN, HIDDEN ** -0.5)))
         for part, n, rows in G_EXPERTS:
             matrix(p + f"ffn_{part}_exps.weight", [n, rows, EXPERTS], n ** -0.5)
+    if qwen3:
+        a = "qwen3moe."
+        metadata = [
+            ("general.architecture", 8, "qwen3moe"), (a + "block_count", 4, LAYERS), (a + "embedding_length", 4, HIDDEN),
+            (a + "attention.head_count", 4, Q_HEADS), (a + "attention.head_count_kv", 4, KV_HEADS),
+            (a + "attention.key_length", 4, HEAD_DIM), (a + "attention.value_length", 4, HEAD_DIM),
+            (a + "attention.layer_norm_rms_epsilon", 6, 1e-6), (a + "rope.freq_base", 6, 1000000.0),
+            (a + "expert_count", 4, EXPERTS), (a + "expert_used_count", 4, TOPK),
+            (a + "expert_feed_forward_length", 4, G_INTER)]
+        write_gguf(os.path.join(snap, "model.gguf"), metadata + (gguf_tokenizer() if tokenizer else []), tensors)
+        with open(os.path.join(snap, "gguf.json"), "w") as f:
+            json.dump({"gguf": "model.gguf"}, f)
+        write_tokenizer(snap)
+        return
     a = "qwen35moe."
     write_gguf(os.path.join(snap, "model.gguf"), [
         ("general.architecture", 8, "qwen35moe"), (a + "block_count", 4, LAYERS), (a + "embedding_length", 4, HIDDEN),
@@ -1696,6 +1712,56 @@ class Serve:
         log = self.log()
         self.err.close()
         return log
+
+
+def write_qwen3_fixture(snap):
+    write_gguf_fixture(snap, qwen3=True)
+
+
+@unittest.skipUnless(ENGINE, "make test-metal-graph runs it (QWEN36_GRAPH_ENGINE)")
+class Qwen3GgufGraphTest(GraphRuns):
+    """Qwen3 (qwen3moe: Qwen3-30B-A3B, Qwen3-Coder-30B-A3B) on the graph: every layer an attention layer, q without the
+    output gate, no shared expert. The graph against the CPU engine on the same file (write_qwen3_fixture). Where the
+    device cannot run the graph (CI's virtual Macs) only the device may be the reason it is off."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.start("qwen3-gguf-graph-", write_qwen3_fixture)
+        if cls.off and not any(f"the Metal graph is off: {why};" in cls.off for why in Qwen36GgufGraphTest.DEVICE):
+            cls.tearDownClass()
+            raise AssertionError("the Metal graph does not take the Qwen3 fixture: " + cls.off)
+
+    def assert_graph(self, run):
+        self.assert_ran(run, True)
+        m = G_PRODUCTS.search(run["stderr"])
+        self.assertTrue(m and int(m.group(1)) > 0 and int(m.group(2)) > 0, run["stderr"][-3000:])
+
+    def test_exact_matches_the_cpu_engine(self):
+        """Prompt and decode with 24 and 300 expert slots, and a prompt of 1600 tokens in batches of 1024 rows: the
+        CPU engine's layers and logits within 1e-4 of their largest value, and its text."""
+        self.graph()
+        long = (long_text(1600), 2, 24, {"QWEN36_PROMPT_ROWS": "1024"})
+        for text, n_new, slots, env in ((PROMPT, 1, 24, {}), (PROMPT, 6, 24, {}), (PROMPT, 6, 300, {}), long):
+            g = self.run_engine(text, n_new, EXACT, {"QWEN_EXPERT_CACHE_BYTES": str(slots * gguf_payload())}, env)
+            c = self.run_engine(text, n_new, G_CPU)
+            self.assert_graph(g)
+            self.assert_ran(c, False)
+            self.assert_close(g, c, 1e-4, f"Qwen3: exact graph and CPU engine, {n_new} tokens after {len(text)} characters")
+            self.assertEqual(g["stdout"], c["stdout"])
+
+    def test_fast_is_close_to_exact(self):
+        """The fast kernels against the exact ones: a long prompt in batches, and decode with experts evicted."""
+        self.graph()
+        text, env = long_text(1600), {"QWEN36_PROMPT_ROWS": "1024"}
+        f = self.run_engine(text, 2, G_STREAM_CACHE, env)
+        x = self.run_engine(text, 2, EXACT, G_STREAM_CACHE, env)
+        self.assert_graph(f)
+        self.assert_close(x, f, 3e-4, "Qwen3: fast and exact graph, 1600 tokens in batches of 1024 rows")
+        f = self.run_engine(PROMPT, 6, G_SMALL_CACHE)
+        x = self.run_engine(PROMPT, 6, EXACT, G_SMALL_CACHE)
+        self.assert_graph(f)
+        self.assert_close(x, f, 3e-4, "Qwen3: fast and exact graph, decode")
+        self.assertEqual(x["stdout"], f["stdout"])
 
 
 if __name__ == "__main__":
