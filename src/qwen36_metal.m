@@ -1102,6 +1102,8 @@ int q36_attn_split(q36_tensor *query, q36_tensor *gate, q36_tensor *key, q36_ten
     return 1;
 }
 
+static uint64_t q36_kv_bytes(const q36_tensor *kc, const q36_shape *s);   /* below, with q36_attn_kv */
+
 int q36_attn_prep(q36_tensor *query, q36_tensor *gate, q36_tensor *key, q36_tensor *kc, q36_tensor *vc, q36_tensor *q,
                   q36_tensor *k, q36_tensor *v, q36_tensor *qn, q36_tensor *kn, q36_tensor *rot, float eps,
                   const q36_shape *s) {
