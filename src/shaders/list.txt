@@ -1,0 +1,75 @@
+# Vulkan shaders: NAME SOURCE [-DFLAG]. NAME.spv is compiled from SOURCE.comp.
+attention_absorb attention_absorb
+chain_ares chain_ares
+chain_attn chain_attn
+chain_attn_coop chain_attn_coop
+chain_attn_dec chain_attn_dec
+chain_attn_flash chain_attn_flash
+chain_attn_full chain_attn_full
+chain_attnb chain_attnb
+chain_copy2d chain_copy2d
+chain_dnconv chain_dnconv
+chain_dnconv_rows chain_dnconv_rows
+chain_dnrec chain_dnrec
+chain_dnrec_rows chain_dnrec_rows
+chain_dsa chain_dsa
+chain_dsv4 chain_dsv4
+chain_dsv4_idx chain_dsv4_idx
+chain_dsv4_pa chain_dsv4_pa
+chain_enc chain_enc
+chain_ew chain_ew
+chain_fetch chain_fetch
+chain_gemm chain_gemm
+chain_gemv chain_gemv
+chain_gemv2 chain_gemv2
+chain_gemv_bd chain_gemv_bd
+chain_gemv_bd_i8 chain_gemv_bd -DIDOT
+chain_hadamard chain_hadamard
+chain_hgemv chain_hgemv
+chain_ink2 chain_ink2
+chain_kda chain_kda
+chain_kda_rows chain_kda -DROWS
+chain_kvs chain_kvs
+chain_mhc chain_mhc
+chain_mla chain_mla
+chain_mla_dec chain_mla_dec
+chain_moe chain_moe
+chain_moe_gv chain_moe_gv
+chain_moe_i8 chain_moe -DIDOT
+chain_moe_rows chain_moe_rows
+chain_norm chain_norm
+chain_ple chain_ple
+chain_qsa chain_qsa
+chain_relattn chain_relattn
+chain_relattn_tile chain_relattn_tile
+chain_rope chain_rope
+chain_route chain_route
+chain_sconv chain_sconv
+chain_vae chain_vae
+expert_act expert_act
+expert_act_v4 expert_act_v4
+expert_sum expert_sum
+qmatmul qmatmul
+qmatmul_bd qmatmul_bd
+qmatmul_coop qmatmul_coop
+qmatmul_gate_up qmatmul_gate_up
+qmatmul_gate_up_bd qmatmul_gate_up_bd
+qmatmul_gemm qmatmul_gemm
+qmatmul_gemm_bd qmatmul_gemm_bd
+qmatmul_gemm_bdc qmatmul_gemm_bdc
+qmatmul_gemm_bdcw qmatmul_gemm_bdcw
+qmatmul_grp qmatmul_grp
+qmatmul_grp_bd qmatmul_grp_bd
+qmatmul_grp_bdc qmatmul_grp_bdc
+qmatmul_grp_bdcw qmatmul_grp_bdcw
+qmatmul_grp_gate_up qmatmul_grp -DGATE_UP
+qmatmul_grp_gate_up_bd qmatmul_grp_bd -DGATE_UP
+qmatmul_grp_gate_up_bdc qmatmul_grp_bdc -DGATE_UP
+qmatmul_grp_gate_up_bdcw qmatmul_grp_bdcw -DGATE_UP
+qmatmul_grp_gate_up_q qmatmul_grp_q -DGATE_UP
+qmatmul_grp_gate_up_qc qmatmul_grp_qc -DGATE_UP
+qmatmul_grp_gemv qmatmul_grp_gemv
+qmatmul_grp_gemv_gate_up qmatmul_grp_gemv -DGATE_UP
+qmatmul_grp_q qmatmul_grp_q
+qmatmul_grp_qc qmatmul_grp_qc
+rmsnorm rmsnorm

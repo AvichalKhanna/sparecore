@@ -4942,7 +4942,7 @@ static const char *qwen_gguf_graph_off(const Cfg *c, char *text, size_t cap) {
             }
     return NULL;
 refused:
-    snprintf(text, cap, "%s is %s, a type its kernels do not read (Q8_0, Q4_K, Q5_K, Q6_K, IQ4_NL, IQ4_XS%s)", name,
+    snprintf(text, cap, "%s is %s, a type its kernels do not read (Q8_0, Q2_K to Q6_K, IQ2, IQ3, IQ4%s)", name,
              gq_type_name(type), experts ? "" : ", and floats in a dense matrix");
     return text;
 }
@@ -13246,6 +13246,7 @@ static void vk_tier_start(Model *m, const char *snap, int cap, int expert_is_int
         for (int i = 0; i < n; i++) {
             Slot tmp; memset(&tmp, 0, sizeof tmp);
             slot_ensure_allocated(m, &tmp);
+            tmp.eid = pe[i];   /* gq_slot_i8 takes the expert's ".scale" factors by it: 0 gave every expert the first one's */
             mine_mxp_thread_off = 1;   /* mine: for the device, full precision */
             load_expert_merged(m, pl[i], pe[i], &tmp);
             mine_mxp_thread_off = 0;

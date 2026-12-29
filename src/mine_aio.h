@@ -280,6 +280,9 @@ int mine_aio_wait(MineAio *a, MineAioReq *r) {
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
+#if defined(__linux__) && !defined(O_DIRECT)
+#error "define _GNU_SOURCE before the first include: without it O_DIRECT is missing and every read is cached"
+#endif
 
 void *mine_aio_alloc(size_t n) {
     void *p = NULL;
@@ -314,6 +317,9 @@ static int mine_aio__read(MineAio *a, MineAioReq *r) {
         if (n < 0) { r->got = got; return errno ? errno : EIO; }
         if (n == 0) break;                         /* end of file */
         got += (uint32_t)n;
+        /* the file ends inside a block: asking again from there is an unaligned O_DIRECT read, which some
+         * file systems refuse (EINVAL) instead of answering 0 */
+        if (r->off + got >= a->file_size) break;
     }
     r->got = got;
     return 0;

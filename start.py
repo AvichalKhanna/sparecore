@@ -23,7 +23,7 @@ def main():
     args, rest = ap.parse_known_args()
     engine = ROOT / "build" / ("qwen36.exe" if os.name == "nt" else "qwen36")
     if not engine.is_file():
-        sys.exit(f"{engine} is missing: run build.bat first")
+        sys.exit(f"{engine} is missing: run {'build.bat' if os.name == 'nt' else 'make'} first")
     try:
         packed = json.loads((Path(args.model) / "gguf.json").read_text(encoding="utf-8")).get("mode") == "copy"
     except (OSError, ValueError):

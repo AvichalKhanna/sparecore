@@ -7,6 +7,8 @@ rem   build.bat cuda       only coli_cuda.dll (nvcc and MSVC; several minutes)
 rem
 rem Needs: MSYS2 with mingw-w64 GCC (on PATH, or MSYS2_ROOT set to the MSYS2 folder), and for the CUDA part the
 rem CUDA Toolkit 12.x (CUDA_PATH, set by its installer) and Visual Studio 2022 with the C++ tools.
+rem With VK=1 the engine also runs Intel and AMD cards, through Vulkan: set VK=1 first. That needs the Vulkan SDK
+rem (VULKAN_SDK, set by its installer), or its headers and glslc from MSYS2 with GLSLC set to glslc.
 rem ARCH=native compiles for this PC's CPU. For another PC set ARCH first, for example: set ARCH=x86-64-v3
 rem OUT is the folder it builds into. The release uses: set ARCH=x86-64-v3 and set OUT=%CD%\dist\bin
 setlocal
@@ -28,15 +30,33 @@ if defined MSYS2_ROOT set "PATH=%MSYS2_ROOT%\mingw64\bin;%PATH%"
 where gcc >nul 2>nul || (echo gcc not found: install MSYS2 mingw-w64 GCC, or set MSYS2_ROOT & exit /b 1)
 if not defined ARCH set "ARCH=native"
 set "F=-D_FILE_OFFSET_BITS=64 -O3 -march=%ARCH% -fopenmp -Wall -Wextra -Wno-unused-parameter -Wno-misleading-indentation -Wno-unused-function -DCOLI_CUDA"
+set "VKOBJ="
+set "VKSRC="
+if "%VK%"=="1" (
+  if not defined GLSLC set "GLSLC=%VULKAN_SDK%\Bin\glslc"
+  set "F=%F% -DCOLI_VULKAN"
+  if defined VULKAN_SDK set "C_INCLUDE_PATH=%VULKAN_SDK%\Include"
+  set "VKSRC=backend_vulkan vk_tier vk_chain"
+  set VKOBJ="%OBJ%\backend_vulkan.o" "%OBJ%\vk_tier.o" "%OBJ%\vk_chain.o"
+)
 echo === qwen36.exe (-march=%ARCH%)
-for %%f in (qwen36_tier backend_loader cu_tier omp_spin qwen36) do (
+for %%f in (qwen36_tier backend_loader cu_tier omp_spin %VKSRC% qwen36) do (
   echo     %%f.c
   gcc %F% -c %%f.c -o "%OBJ%\%%f.o" || exit /b 1
 )
 rem omp_spin.c takes the place of GCC's OpenMP runtime: its threads wait by spinning, not by sleeping
 if exist "%OBJ%\libgomp.a" del "%OBJ%\libgomp.a"
 ar rcs "%OBJ%\libgomp.a" "%OBJ%\omp_spin.o" || exit /b 1
-gcc %F% "%OBJ%\qwen36.o" "%OBJ%\qwen36_tier.o" "%OBJ%\backend_loader.o" "%OBJ%\cu_tier.o" -o "%OUT%\qwen36.exe" -L"%OBJ%" -lm -fopenmp -static -lpsapi -lws2_32 || exit /b 1
+gcc %F% "%OBJ%\qwen36.o" "%OBJ%\qwen36_tier.o" "%OBJ%\backend_loader.o" "%OBJ%\cu_tier.o" %VKOBJ% -o "%OUT%\qwen36.exe" -L"%OBJ%" -lm -fopenmp -static -lpsapi -lws2_32 || exit /b 1
+rem what the launcher may plan with
+if "%VK%"=="1" (echo cuda vulkan> "%OUT%\backends") else (echo cuda> "%OUT%\backends")
+if not "%VK%"=="1" goto shaders_done
+echo === shaders
+if not exist "%OUT%\shaders" mkdir "%OUT%\shaders"
+for /f "eol=# tokens=1-3" %%a in (shaders\list.txt) do (
+  call "%GLSLC%" --target-env=vulkan1.2 %%c shaders/%%b.comp -o "%OUT%\shaders\%%a.spv" || exit /b 1
+)
+:shaders_done
 if /i "%~1"=="engine" goto done
 
 :cuda

@@ -10,6 +10,10 @@ Qwen3.6-35B-A3B UD-Q2_K_XL):
   RAM_GB 3.2: 1.54 GB of cache, 1.98 GiB at most in use, and faster
 so the engine used 0.6 GB beyond its cache, and leaving 0.7 GB free was still fine. Everything else is an ESTIMATE
 from these two points: other cards and other models are not measured.
+
+Vulkan (Intel, AMD) and Metal (Apple Silicon) plans use the same constants and are ESTIMATES throughout. An integrated
+GPU is left out unless the user asks: it reads the same RAM as the processor, and Qwen3.6 on an Intel Iris Xe decoded
+2.1 tokens a second on the processor and 1.7 to 2.1 with Vulkan (measured by the Colibri project).
 """
 import math
 
@@ -17,13 +21,16 @@ GB, GIB = 1_000_000_000, 1 << 30
 
 ENGINE_GB = 0.62          # what the engine holds beyond its cache once the dense part is on the GPU
 LOAD_GB = 0.2             # what its own count of the dense part has on top of the file's bytes
-RESERVE_GB = 1.0          # left free for Windows and other programs, at least
+RESERVE_GB = 1.0          # left free for the system and other programs, at least
 RESERVE_SHARE = 0.08      # of all RAM, on bigger PCs
 TIGHT_GB = 0.45           # below this Windows starts paging the cache out (measured)
 VRAM_KEPT_GIB = 1.5       # of the free VRAM: the conversation, staging buffers and the display
 COMMIT_SPARE_GB = 0.9     # beyond the cache and the GPU's part: the conversation, the CUDA context, and some room
 VRAM_LEAST_GIB = 0.8      # below this the GPU is not worth starting
 MIN_COMPUTE = 7.5         # GTX 16 series; the shipped GPU code has nothing older
+VULKAN_KEPT_GIB = 1.3     # of a Vulkan card's free memory: the engine keeps 1 GiB back itself, and the conversation
+INTEL = 0x8086            # its PCI vendor number
+METAL_ARCHES = ("qwen35moe", "qwen3next")   # what the Metal engine runs; the others use the processor on a Mac
 
 ENGINE_ARCHES = ("qwen35moe", "qwen3moe", "qwen3next", "qwen35", "qwen3", "flint", "muse-spark", "lfm3")
 
@@ -53,20 +60,52 @@ def facts_of(reader):
             "dense_bytes": total - experts - embed - head}
 
 
-def make_plan(facts, snap, use_gpu=True):
-    """The settings for this model on this PC; never raises for a PC that is too small, it says so."""
+def _vulkan(facts, cards, igpu, env, warnings):
+    """Settings for the best Vulkan card: (GiB of its memory in use, whether that memory is the computer's RAM)."""
+    usable = [g for g in cards if igpu or not g["integrated"]]
+    if not usable:
+        if cards:
+            warnings.append(f"{cards[0]['name']} is part of the processor and shares its memory, so it is not used: it is "
+                            "rarely faster (--igpu tries it)")
+        return 0.0, False
+    card = max(usable, key=lambda g: (not g["integrated"], g["free"]))
+    settings = {"COLI_CUDA": "0", "COLI_VULKAN": "1", "COLI_VK_DEV": card["id"]}
+    if card["integrated"]:
+        if card["vendor"] == INTEL:
+            settings["COLI_VK_CHAIN"] = "0"   # the dense part on the processor: faster on the Iris Xe
+        env.update(settings)
+        warnings.append(f"{card['name']} shares the computer's RAM; without --igpu it may be faster")
+        return 0.1, True
+    vram = math.floor((card["free"] / GIB - VULKAN_KEPT_GIB) * 10) / 10
+    if vram < VRAM_LEAST_GIB or facts["dense_bytes"] > vram * GIB:
+        warnings.append(f"{card['name']} has {card['free'] / GIB:.1f} GB of free memory, too little for this model, so it is "
+                        "not used")
+        return 0.0, False
+    env.update(settings)
+    return vram, False
+
+
+def make_plan(facts, snap, use_gpu=True, backends=("cuda",), igpu=False):
+    """The settings for this model on this PC; never raises for a PC that is too small, it says so.
+    backends: what the engine was built with ("cuda", "vulkan", "metal"); igpu: use a GPU inside the processor too."""
     problems, warnings, env, short = [], [], {}, False   # short: closing other programs would help
     if facts["arch"] not in ENGINE_ARCHES:
         problems.append(f"this engine does not run the '{facts['arch']}' model family")
     if not snap["cpu"]["avx2"]:
-        problems.append("the processor has no AVX2, which the engine needs")
+        problems.append("the processor is too old: it lacks AVX2 (on ARM: the dot product instructions), which the engine needs")
     free, total = snap["ram"]["free"] / GB, snap["ram"]["total"] / GB
     dense, embed = facts["dense_bytes"] / GB, facts["embed_bytes"] / GB
     moe = facts["experts"] > 0 and facts["expert_bytes"] > 0
 
-    vram = 0.0
-    cards = [(i, g) for i, g in enumerate(snap["gpus"]) if g["compute"] >= MIN_COMPUTE]
-    if use_gpu and cards:
+    vram, shared, metal = 0.0, False, False   # shared: the GPU's memory is the computer's RAM
+    nvidia = [g for g in snap["gpus"] if g.get("api", "cuda") == "cuda"]
+    vulkan = [g for g in snap["gpus"] if g.get("api") == "vulkan"]
+    cards = [(i, g) for i, g in enumerate(nvidia) if g["compute"] >= MIN_COMPUTE]
+    if use_gpu and any(g.get("api") == "metal" for g in snap["gpus"]):
+        metal = shared = facts["arch"] in METAL_ARCHES and moe
+        if not metal:
+            warnings.append("this model family does not run on the Mac's GPU yet")
+    elif use_gpu and cards:
         index, card = max(cards, key=lambda c: c[1]["free"])
         vram = math.floor((card["free"] / GIB - VRAM_KEPT_GIB) * 10) / 10
         if vram < VRAM_LEAST_GIB:
@@ -74,14 +113,24 @@ def make_plan(facts, snap, use_gpu=True):
             vram = 0.0
         elif index:
             env.update(COLI_GPUS=str(index), CUDA_DEVICE_ORDER="PCI_BUS_ID")   # nvidia-smi's numbering
+    elif use_gpu and vulkan:
+        vram, shared = _vulkan(facts, vulkan, igpu, env, warnings)
     elif use_gpu:
-        warnings.append("the NVIDIA card is older than the GTX 16 series, so it is not used" if snap["gpus"]
-                        else "no NVIDIA card found")
-    if vram:
+        warnings.append("the NVIDIA card is older than the GTX 16 series, so it is not used" if nvidia
+                        else "no NVIDIA card found" if tuple(backends) == ("cuda",)
+                        else "no graphics card found that this build can use")
+    gpu = bool(vram) or metal
+    if vram and "COLI_VULKAN" not in env:
         env["CUDA_EXPERT_GB"] = f"{vram:.1f}"
-    else:
+    if not vram:
         env["COLI_CUDA"] = "0"
-        warnings.append("running on the processor only, which is much slower")
+    if not gpu:
+        if "metal" in backends:
+            env["COLI_METAL"] = "0"
+        warnings.append("running on the processor only, which is much slower" if not vulkan or igpu
+                        else "running on the processor only")
+    if shared:
+        vram = 0.0   # counted as RAM below
     on_gpu = bool(vram) and dense <= vram * GIB / GB
     if vram and not on_gpu:
         warnings.append("the model's dense part does not fit the GPU, so part of it runs on the processor")
@@ -96,6 +145,8 @@ def make_plan(facts, snap, use_gpu=True):
         need = in_ram + least + TIGHT_GB
         env["RAM_GB"] = f"{dense + embed + LOAD_GB + cache:.2f}"
         slots = min(facts["experts"], int(cache / (facts["layers"] * slot) + 1e-6))
+        if metal:
+            env["QWEN_EXPERT_CACHE_BYTES"] = str(int(cache * GB))   # the Metal engine's own cache, for all layers
         if free >= need and free - in_ram - cache < min(reserve, RESERVE_GB) - 0.05:
             warnings.append("memory is tight: closing other programs will make it faster")
             short = True
@@ -116,4 +167,4 @@ def make_plan(facts, snap, use_gpu=True):
     if snap["power"]["on_battery"]:
         warnings.append("on battery: plug in for full speed")
     return Plan(ok=not problems, problems=problems, warnings=warnings, env=env, cache_gb=round(cache, 2),
-                slots=slots, gpu=bool(vram), need_ram_gb=round(need, 2), vram_gb=vram, short=short)
+                slots=slots, gpu=gpu, need_ram_gb=round(need, 2), vram_gb=vram, short=short)

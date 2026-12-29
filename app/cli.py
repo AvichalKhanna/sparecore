@@ -36,6 +36,7 @@ import programs     # noqa: E402
 GB = profiler.GB
 MARK = "sparecore.json"   # written into every model folder this program makes, last
 ENGINE_NAME = "qwen36.exe" if os.name == "nt" else "qwen36"
+BUILD = "build.bat" if os.name == "nt" else "make"
 
 
 class Stop(Exception):
@@ -101,6 +102,18 @@ def set_config(**values):
 
 def models_dir():
     return Path(config().get("models") or home() / "models")
+
+
+def engine_path():
+    return Path(os.environ.get("SPARECORE_ENGINE_EXE") or ROOT / "build" / ENGINE_NAME)
+
+
+def backends():
+    """What the engine was built with, from the file its build leaves beside it: "cuda", "vulkan", "metal"."""
+    try:
+        return tuple(engine_path().with_name("backends").read_text(encoding="utf-8").split())
+    except OSError:
+        return ("cuda",)   # the Windows build
 
 
 def engine_defaults():
@@ -305,10 +318,13 @@ def resolve(name, args):
 
 # ------------------------------------------------------------------ running
 def check_fit(facts, args):
-    plan = planner.make_plan(facts, profiler.snapshot(), use_gpu=not args.cpu)
+    def plan_now():
+        return planner.make_plan(facts, profiler.snapshot(gpu=not args.cpu, backends=backends()), use_gpu=not args.cpu,
+                                 backends=backends(), igpu=args.igpu)
+    plan = plan_now()
     if plan["short"] and not args.force and not args.dry_run and programs.offer(say):
         time.sleep(1)   # Windows takes a moment to hand the memory back
-        plan = planner.make_plan(facts, profiler.snapshot(), use_gpu=not args.cpu)
+        plan = plan_now()
     if not plan["ok"] and not args.force:
         lines = ["This model will not run here right now:"] + [f"  - {p}" for p in plan["problems"]]
         if any("free RAM" in p for p in plan["problems"]):
@@ -344,9 +360,9 @@ def plan_start(args):
     info = read_json(folder / MARK, {}) or {}
     source = model_file(folder)
     facts = info.get("facts") or read_facts(source)
-    engine = Path(os.environ.get("SPARECORE_ENGINE_EXE") or ROOT / "build" / ENGINE_NAME)
+    engine = engine_path()
     if not engine.is_file():
-        raise Stop(f"{engine} is missing: " + ("run build.bat first." if (ROOT / "src").is_dir() else "install again."))
+        raise Stop(f"{engine} is missing: " + (f"run {BUILD} first." if (ROOT / "src").is_dir() else "install again."))
     others = [p for p in profiler.processes() if p["name"].lower() == ENGINE_NAME]
     if others and not args.force:
         raise Stop("A SpareCore model is already running on this PC, and two would fight over the memory. "
@@ -358,7 +374,8 @@ def plan_start(args):
     say(f"Starting {name} ({info.get('status', 'experimental')}).")
     if plan["slots"]:
         say(f"  RAM: about {plan['cache_gb']} GB of experts ({plan['slots']} a layer). "
-            + (f"GPU: up to {plan['vram_gb']} GB." if plan["gpu"] else "GPU: not used."))
+            + (f"GPU: up to {plan['vram_gb']} GB." if plan["vram_gb"] else "GPU: used, in the same RAM." if plan["gpu"]
+               else "GPU: not used."))
     for w in plan["warnings"] + ([] if plan["ok"] else plan["problems"]):
         say(f"  Note: {w}.")
     if folder.parent == models_dir() and not args.dry_run:
@@ -400,8 +417,8 @@ def why_it_stopped(log, start=0):
     except OSError:
         return ""
     if re.search(r"\bOOM\b|out of memory|cannot allocate|paging file", text, re.I):
-        return ("The engine ran out of memory. Close other programs, or free space on the drive that holds the Windows "
-                "page file, then start again.")
+        return ("The engine ran out of memory. Close other programs" + (", or free space on the drive that holds the Windows "
+                "page file," if os.name == "nt" else "") + " then start again.")
     return f"The engine's log is {log}" if "exited unexpectedly" in text else ""
 
 
@@ -450,6 +467,7 @@ def chat_command(args):
     log.parent.mkdir(parents=True, exist_ok=True)
     command = [sys.executable, str(ROOT / "app" / "cli.py"), "run", str(folder), "--port", str(args.port),
                *(["--ctx", str(args.ctx)] if args.ctx else []), *(["--cpu"] if args.cpu else []),
+               *(["--igpu"] if args.igpu else []),
                *(["--force"] if args.force else []), *args.rest]
     # a process group of its own: Ctrl+C in the chat stops a reply, not the engine
     group = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt" else {"start_new_session": True}
@@ -475,11 +493,11 @@ def chat_command(args):
 
 # ------------------------------------------------------------------ the other commands
 def show_list(args):
-    snap, have = profiler.snapshot(), installed()
+    snap, have = profiler.snapshot(backends=backends()), installed()
     here = max([profiler.disk_free(models_dir())] + [free for _, free in profiler.drives()])
     say(f"{'NAME':18} {'DOWNLOAD':>9}  {'CHECKED BY US':14} THIS PC, RIGHT NOW")
     for m in catalog():
-        plan = planner.make_plan(m["facts"], snap)
+        plan = planner.make_plan(m["facts"], snap, backends=backends())
         verdict = "ready to run" if plan["ok"] else "; ".join(plan["problems"])
         if m["id"] in have:
             verdict = "downloaded, " + verdict
@@ -495,19 +513,20 @@ def show_list(args):
 
 def show_status(args):
     while True:
-        snap = profiler.snapshot(programs=True)
+        snap = profiler.snapshot(programs=True, backends=backends())
         if args.json:
             say(json.dumps(snap))
         else:
             if args.watch:
                 say("\x1b[2J\x1b[H" if sys.stdout.isatty() else "")
             ram = snap["ram"]
-            say(f"Processor  {snap['cpu']['name']}" + ("" if snap["cpu"]["avx2"] else "  (no AVX2: not supported)"))
+            say(f"Processor  {snap['cpu']['name']}" + ("" if snap["cpu"]["avx2"] else "  (too old: not supported)"))
             say(f"RAM        {gb(ram['free'])} free of {gb(ram['total'])}")
             for g in snap["gpus"]:
-                say(f"GPU        {g['name']}: {gb(g['free'])} free of {gb(g['total'])}, driver {g['driver']}")
+                say(f"GPU        {g['name']}: {gb(g['free'])} free of {gb(g['total'])}, "
+                    + (f"driver {g['driver']}" if "driver" in g else "shared with the processor" if g["integrated"] else "Vulkan"))
             if not snap["gpus"]:
-                say("GPU        no NVIDIA card or driver found")
+                say("GPU        " + ("no NVIDIA card or driver found" if backends() == ("cuda",) else "none that this build can use"))
             say(f"Models     {models_dir()}  ({gb(profiler.disk_free(models_dir()))} free on that drive)")
             if snap["power"]["on_battery"]:
                 say("Power      on battery: the engine is slower")
@@ -571,7 +590,7 @@ def parser():
     ap = argparse.ArgumentParser(prog="sparecore", description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--version", action="version", version=f"SpareCore engine {version()}")
-    ap.set_defaults(call=choose, yes=False, link=False, cpu=False, force=False, dry_run=False, port=8080, ctx=None,
+    ap.set_defaults(call=choose, yes=False, link=False, cpu=False, igpu=False, force=False, dry_run=False, port=8080, ctx=None,
                     rest=[])
     sub = ap.add_subparsers(metavar="COMMAND")
     for command, call, about in (("run", run, "start a model"),
@@ -583,6 +602,7 @@ def parser():
         p.add_argument("--ctx", type=int, help="context length in tokens; coding agents need 16384 or more")
         p.add_argument("--yes", action="store_true", help="agree to the download or copy without being asked")
         p.add_argument("--cpu", action="store_true", help="do not use the GPU")
+        p.add_argument("--igpu", action="store_true", help="use the graphics inside the processor too (Vulkan builds)")
         p.add_argument("--link", action="store_true", help="read the GGUF in place: no second copy on disk, slower")
         p.add_argument("--force", action="store_true", help="start even when it does not seem to fit")
         p.add_argument("--dry-run", action="store_true", help="show the settings it would use, then stop")

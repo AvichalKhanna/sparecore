@@ -96,14 +96,78 @@ class Planner(unittest.TestCase):
         self.assertFalse(planner.make_plan(FACTS["qwen3.6"], pc(8, avx2=False))["ok"])
 
 
+class OtherGpus(unittest.TestCase):
+    """Vulkan (Intel, AMD, NVIDIA) and Metal (Apple Silicon) builds."""
+    def plan(self, *cards, free=16, model="qwen3.6", backends=("vulkan",), **options):
+        snap = pc(free, total=32, vram_free=None)
+        snap["gpus"] = [{"name": "card", "id": f"8086:{i:04x}", "vendor": planner.INTEL, "total": 16 * GIB, "free": int(size * GIB),
+                         "integrated": False, "api": "vulkan", **more} for i, (size, more) in enumerate(cards)]
+        return planner.make_plan(FACTS[model], snap, backends=backends, **options)
+
+    def test_discrete_card(self):
+        plan = self.plan((4, {"integrated": True}), (12, {}), (8, {}))
+        self.assertEqual((plan["env"]["COLI_VULKAN"], plan["env"]["COLI_VK_DEV"], plan["env"]["COLI_CUDA"]), ("1", "8086:0001", "0"))
+        self.assertNotIn("CUDA_EXPERT_GB", plan["env"])
+        self.assertTrue(plan["gpu"])
+
+    def test_card_too_small_for_the_dense_part(self):
+        plan = self.plan((2.2, {}))
+        self.assertNotIn("COLI_VULKAN", plan["env"])
+        self.assertFalse(plan["gpu"])
+
+    def test_integrated_only_when_asked(self):
+        plan = self.plan((8, {"integrated": True}))
+        self.assertNotIn("COLI_VULKAN", plan["env"])
+        self.assertTrue(any("--igpu" in w for w in plan["warnings"]))
+        asked = self.plan((8, {"integrated": True}), igpu=True)
+        self.assertEqual((asked["env"]["COLI_VULKAN"], asked["env"]["COLI_VK_CHAIN"]), ("1", "0"))
+        self.assertEqual((asked["cache_gb"], asked["need_ram_gb"]), (plan["cache_gb"], plan["need_ram_gb"]))   # the same RAM
+
+    def test_nvidia_first(self):
+        snap = pc(8)
+        snap["gpus"].append({"name": "arc", "id": "8086:0001", "vendor": planner.INTEL, "total": 16 * GIB, "free": 15 * GIB,
+                             "integrated": False, "api": "vulkan"})
+        plan = planner.make_plan(FACTS["qwen3.6"], snap, backends=("cuda", "vulkan"))
+        self.assertIn("CUDA_EXPERT_GB", plan["env"])
+        self.assertNotIn("COLI_VULKAN", plan["env"])
+
+    def test_mac(self):
+        mac = (12, {"api": "metal", "integrated": True})
+        plan = self.plan(mac, free=12, backends=("metal",))
+        self.assertTrue(plan["gpu"])
+        self.assertAlmostEqual(int(plan["env"]["QWEN_EXPERT_CACHE_BYTES"]) / GB, plan["cache_gb"], delta=0.01)
+        self.assertNotIn("COLI_METAL", plan["env"])
+        dense = FACTS["qwen3.6"]["dense_bytes"] / GB
+        self.assertLessEqual(plan["cache_gb"] + dense + planner.ENGINE_GB, 12 - planner.RESERVE_GB + 0.01)   # one memory
+        for other in (self.plan(mac, backends=("metal",), use_gpu=False), self.plan(mac, model="qwen3-coder", backends=("metal",))):
+            self.assertEqual(other["env"]["COLI_METAL"], "0")
+            self.assertFalse(other["gpu"])
+
+    def test_never_plans_more_than_is_free(self):
+        for name, facts in FACTS.items():
+            for free in range(4, 200, 3):
+                for card, backend in (((12, {}), "vulkan"), ((9, {"integrated": True}), "vulkan"), ((9, {"api": "metal"}), "metal")):
+                    plan = self.plan(card, free=free / 4, model=name, backends=(backend,), igpu=True)
+                    held = 0 if plan["vram_gb"] else facts["dense_bytes"] / GB
+                    if plan["ok"]:
+                        self.assertLessEqual(plan["cache_gb"] + held + planner.ENGINE_GB, free / 4 - planner.TIGHT_GB + 0.01,
+                                             (name, free / 4, card))
+
+
 class Profiler(unittest.TestCase):
+    def test_mac_memory(self):
+        text = ("Mach Virtual Memory Statistics: (page size of 16384 bytes)\nPages free:                 1000.\n"
+                "Pages active:               5000.\nPages inactive:             2000.\nPages speculative:           300.\n"
+                "Pages wired down:           9000.\nPages purgeable:              20.\n")
+        self.assertEqual(profiler.parse_vm_stat(text), 3320 * 16384)
+        self.assertEqual(profiler.parse_vm_stat(""), 0)
+
     def test_gpu_rows(self):
         rows = profiler.parse_gpus("NVIDIA GeForce GTX 1650, 4096, 3950, 7.5, 610.88\n"
                                    "Old, [N/A], [N/A], [N/A], 1\nNVIDIA-SMI has failed\n")
         self.assertEqual([(r["name"], r["free"], r["compute"]) for r in rows],
                          [("NVIDIA GeForce GTX 1650", 3950 << 20, 7.5)])
 
-    @unittest.skipUnless(os.name == "nt", "Windows")
     def test_this_pc(self):
         ram = profiler.memory()
         self.assertTrue(0 < ram["free"] < ram["total"])

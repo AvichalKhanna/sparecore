@@ -1,18 +1,40 @@
 """What this PC has, and what is free right now: RAM, GPU memory, disk, and which programs hold the RAM.
 
 Standard library only (ctypes on Windows). snapshot() is cheap enough to call once a second, except for the
-GPU numbers, which start nvidia-smi (gpu=False leaves them out).
+GPU numbers, which start another program (gpu=False leaves them out).
 """
 import csv
 import ctypes
+import json
 import os
 import platform
+import re
 import shutil
 import subprocess
+import sys
 from ctypes import wintypes
+from pathlib import Path
 
 GB = 1_000_000_000
-WINDOWS = os.name == "nt"
+WINDOWS, MAC = os.name == "nt", sys.platform == "darwin"
+NVIDIA = 0x10DE   # its PCI vendor number
+
+
+def _answer(*command):
+    """What a small system program prints, or "" when it is missing or fails."""
+    try:
+        out = subprocess.run(command, capture_output=True, text=True, timeout=10,
+                             creationflags=0x08000000 if WINDOWS else 0)   # no console window
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return out.stdout if out.returncode == 0 else ""
+
+
+def _read(path):
+    try:
+        return Path(path).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
 
 
 class _MemoryStatus(ctypes.Structure):
@@ -38,15 +60,25 @@ class _ProcessInfo(ctypes.Structure):   # SYSTEM_PROCESS_INFORMATION, up to the 
 
 
 def memory():
-    """{'total', 'free', 'commit_free'} in bytes. commit_free: what Windows can still promise, page file included."""
+    """{'total', 'free', 'commit_free'} in bytes. free counts the file cache, which the system gives back when asked.
+    commit_free: what Windows can still promise, page file included; 0 elsewhere (not a limit there)."""
     if WINDOWS:
         status = _MemoryStatus(length=ctypes.sizeof(_MemoryStatus))
         if not ctypes.WinDLL("kernel32").GlobalMemoryStatusEx(ctypes.byref(status)):
             raise OSError("Windows did not report its memory")
         return {"total": status.total, "free": status.free, "commit_free": status.commit_free}
-    pages = os.sysconf("SC_PAGE_SIZE")
-    free = os.sysconf("SC_AVPHYS_PAGES") * pages
-    return {"total": os.sysconf("SC_PHYS_PAGES") * pages, "free": free, "commit_free": free}
+    if MAC:
+        return {"total": int(_answer("sysctl", "-n", "hw.memsize") or 0), "free": parse_vm_stat(_answer("vm_stat")),
+                "commit_free": 0}
+    kb = {name: int(size) for name, size in re.findall(r"^(\w+):\s+(\d+) kB", _read("/proc/meminfo"), re.M)}
+    return {"total": kb["MemTotal"] * 1024, "free": kb.get("MemAvailable", kb["MemFree"]) * 1024, "commit_free": 0}
+
+
+def parse_vm_stat(text):
+    """macOS: bytes that are free or hold only what can be read again, from vm_stat's page counts."""
+    size = re.search(r"page size of (\d+) bytes", text)
+    pages = {name: int(n) for name, n in re.findall(r"^Pages ([\w ]+):\s+(\d+)\.", text, re.M)}
+    return int(size[1]) * sum(pages.get(k, 0) for k in ("free", "inactive", "speculative", "purgeable")) if size else 0
 
 
 def battery():
@@ -55,12 +87,30 @@ def battery():
         s = _PowerStatus()
         if ctypes.WinDLL("kernel32").GetSystemPowerStatus(ctypes.byref(s)):
             return {"on_battery": s.ac == 0, "percent": s.percent if s.percent <= 100 and not s.flag & 128 else None}
+    elif MAC:
+        text = _answer("pmset", "-g", "batt")
+        percent = re.search(r"(\d+)%", text)
+        return {"on_battery": "'Battery Power'" in text, "percent": int(percent[1]) if percent else None}
+    else:
+        for supply in Path("/sys/class/power_supply").glob("BAT*"):
+            percent = _read(supply / "capacity").strip()
+            return {"on_battery": _read(supply / "status").strip() == "Discharging",
+                    "percent": int(percent) if percent.isdigit() else None}
     return {"on_battery": False, "percent": None}
 
 
 def cpu():
-    """{'name', 'cores', 'avx2'}: the released engine needs AVX2."""
+    """{'name', 'cores', 'avx2'}: the engine is compiled for AVX2 or, on ARM, for the dot product instructions, and
+    'avx2' says whether this processor has what its build needs."""
     name, avx2 = platform.processor(), True
+    if MAC:
+        name = _answer("sysctl", "-n", "machdep.cpu.brand_string").strip() or name
+        avx2 = platform.machine() == "arm64" or "AVX2" in _answer("sysctl", "-n", "machdep.cpu.leaf7_features")
+    elif not WINDOWS:
+        info = _read("/proc/cpuinfo")
+        model = re.search(r"^model name\s*:\s*(.+)$", info, re.M)
+        name = model[1].strip() if model else name or platform.machine()
+        avx2 = bool(re.search(r"^(flags|Features)\s*:.*\b(avx2|asimddp)\b", info, re.M))
     if WINDOWS:
         import winreg
         try:
@@ -97,20 +147,46 @@ def gpus():
     smi = nvidia_smi()
     if not smi:
         return []
+    return parse_gpus(_answer(smi, "--query-gpu=name,memory.total,memory.free,compute_cap,driver_version",
+                              "--format=csv,noheader,nounits"))
+
+
+def vulkan_gpus():
+    """The cards Vulkan reports (vulkan_devices.py), [] without Vulkan."""
+    text = _answer(sys.executable, str(Path(__file__).with_name("vulkan_devices.py")))
     try:
-        out = subprocess.run([smi, "--query-gpu=name,memory.total,memory.free,compute_cap,driver_version",
-                              "--format=csv,noheader,nounits"], capture_output=True, text=True, timeout=10,
-                             creationflags=0x08000000 if WINDOWS else 0)   # no console window
-    except (OSError, subprocess.SubprocessError):
+        return [{**g, "api": "vulkan"} for g in json.loads(text or "[]")]
+    except ValueError:
         return []
-    return parse_gpus(out.stdout) if out.returncode == 0 else []
+
+
+def all_gpus(backends):
+    """Every graphics card an engine built with these backends can use. An NVIDIA card is listed once."""
+    if "metal" in backends and MAC and platform.machine() == "arm64":
+        ram = memory()
+        return [{"name": cpu()["name"] + " GPU", "api": "metal", "integrated": True, "total": ram["total"], "free": ram["free"]}]
+    cards = gpus() if "cuda" in backends else []
+    if "vulkan" in backends:
+        cards += [g for g in vulkan_gpus() if not (cards and g["vendor"] == NVIDIA)]
+    return cards
 
 
 def processes():
     """[{'pid', 'name', 'ram', 'session', 'parent'}]: every process and the RAM only it holds (Task Manager's number).
     One system call, so protected processes are in it too. [] where Windows does not answer."""
+    if MAC:
+        rows = [line.split(None, 3) for line in _answer("ps", "-axo", "pid=,ppid=,rss=,comm=").splitlines()]
+        return [{"pid": int(r[0]), "name": os.path.basename(r[3]), "ram": int(r[2]) * 1024, "session": 0, "parent": int(r[1])}
+                for r in rows if len(r) == 4]
     if not WINDOWS:
-        return []
+        found = []
+        for entry in Path("/proc").glob("[0-9]*"):
+            status = dict(re.findall(r"^(\w+):\s*(.*)$", _read(entry / "status"), re.M))
+            if "Name" in status:   # it can end while we look; a kernel thread has no memory lines
+                kb = status.get("RssAnon", "0 kB").split()[0]
+                found.append({"pid": int(entry.name), "name": status["Name"], "ram": int(kb) * 1024, "session": 0,
+                              "parent": int(status.get("PPid", 0))})
+        return found
     query = ctypes.WinDLL("ntdll").NtQuerySystemInformation
     query.argtypes = [ctypes.c_ulong, ctypes.c_void_p, ctypes.c_ulong, ctypes.POINTER(ctypes.c_ulong)]
     query.restype = ctypes.c_long
@@ -160,9 +236,9 @@ def disk_free(path):
 
 
 def drives():
-    """Fixed drives as [(root, free bytes)], most free first."""
+    """Fixed drives as [(root, free bytes)], most free first; elsewhere than on Windows the home folder's."""
     if not WINDOWS:
-        return [("/", disk_free("/"))]
+        return [(str(Path.home()), disk_free(Path.home()))]
     kernel32, found = ctypes.WinDLL("kernel32"), []
     kernel32.GetDriveTypeW.argtypes = [wintypes.LPCWSTR]
     mask = kernel32.GetLogicalDrives()
@@ -176,8 +252,8 @@ def drives():
     return sorted(found, key=lambda d: -d[1])
 
 
-def snapshot(gpu=True, programs=False):
-    snap = {"cpu": cpu(), "ram": memory(), "power": battery(), "gpus": gpus() if gpu else []}
+def snapshot(gpu=True, programs=False, backends=("cuda",)):
+    snap = {"cpu": cpu(), "ram": memory(), "power": battery(), "gpus": all_gpus(backends) if gpu else []}
     if programs:
         snap["programs"] = by_program(processes())
     return snap
