@@ -26,6 +26,8 @@ jobs:
       - run: bash .github/run.sh make test VK=1
       - run: bash .github/run.sh python3 tests/test_app.py
       - run: bash .github/run.sh make check VK=1
+      - name: The one-line install, from this checkout
+        run: SPARECORE_REPO=$GITHUB_WORKSPACE SPARECORE_BRANCH=${{ github.ref_name }} bash .github/run.sh sh install.sh && ~/.local/bin/sparecore --version
       - name: Vulkan on Mesa's software device
         run: bash .github/run.sh python3 tests/small_model.py build/qwen36 COLI_VULKAN=1 COLI_CUDA=0 GQ_EXACT=1 --want "[VK] ready" --timeout 300
       - name: Pack it
@@ -58,6 +60,8 @@ jobs:
       - run: bash .github/run.sh make test-metal-kernels
       - run: bash .github/run.sh make test-metal-graph
       - run: bash .github/run.sh python3 app/cli.py status
+      - name: The one-line install, from this checkout
+        run: SPARECORE_REPO=$GITHUB_WORKSPACE SPARECORE_BRANCH=${{ github.ref_name }} bash .github/run.sh sh install.sh && ~/.local/bin/sparecore --version && ~/.local/bin/sparecore status
       - name: Pack it
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |

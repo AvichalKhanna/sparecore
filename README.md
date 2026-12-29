@@ -25,6 +25,13 @@ Open PowerShell and paste this:
 irm https://raw.githubusercontent.com/AvichalKhanna/sparecore/main/install.ps1 | iex
 ```
 
+On a Mac with Apple Silicon or on Linux (experimental), open a terminal and paste this instead. It builds the engine on
+your computer, which takes a minute or two:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/AvichalKhanna/sparecore/ports/install.sh | sh
+```
+
 Then open a new terminal and start chatting:
 
 ```powershell

@@ -11,7 +11,10 @@ first. `tools\make_release.py` makes the release zip, and `python tests\test_app
 
 ## Linux and macOS (experimental)
 
-There is no download yet: build it from the source, then run `./sparecore chat MODEL` in the folder.
+`curl -fsSL https://raw.githubusercontent.com/AvichalKhanna/sparecore/ports/install.sh | sh` builds it for you: it
+checks what the computer needs, picks the parts below whose tools are installed, runs `make test`, and puts a
+`sparecore` command in `~/.local/bin`. `SPARECORE_CHECK=1` before `sh` also runs `make check` (and the Metal tests on a
+Mac). To build it yourself instead, then run `./sparecore chat MODEL` in the folder:
 
 | Computer | Install first | Build |
 |---|---|---|
