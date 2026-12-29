@@ -646,9 +646,11 @@ def cleanup(args):
 
 
 BENCH = (("default", {}),
+         ("GPU keep-alive off", {"QWEN36_METAL_KEEPALIVE": "0"}),
          ("cheaper unpacking", {"QWEN36_IDS_TABLES": "1"}),
          ("merged small steps", {"QWEN36_FUSE": "1"}),
          ("unpacking + merged", {"QWEN36_IDS_TABLES": "1", "QWEN36_FUSE": "1"}),
+         ("all three", {"QWEN36_IDS_TABLES": "1", "QWEN36_FUSE": "1", "QWEN36_METAL_KEEPALIVE": "0"}),
          ("several rows: experts", {"QWEN36_IDS_ROWS": "4"}),
          ("several rows: dense", {"QWEN36_DENSE_ROWS": "4"}),
          ("experts through the cache", {"QWEN36_RESIDENT": "0"}))
