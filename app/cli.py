@@ -493,30 +493,47 @@ def chat_command(args):
         return chat.talk_to(args.port, model)
     if not args.model and not pick(args):
         return None
-    folder, name, _, _ = plan_start(args)
+    folder, name, _, plan = plan_start(args)
     if args.dry_run:
         return None
     log = home() / "engine.log"
     log.parent.mkdir(parents=True, exist_ok=True)
-    command = [sys.executable, str(ROOT / "app" / "cli.py"), "run", str(folder), "--port", str(args.port),
-               *(["--ctx", str(args.ctx)] if args.ctx else []), *(["--cpu"] if args.cpu else []),
-               *(["--igpu"] if args.igpu else []),
-               *(["--force"] if args.force else []), *args.rest]
-    # a process group of its own: Ctrl+C in the chat stops a reply, not the engine
-    group = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt" else {"start_new_session": True}
-    with open(log, "wb") as out:
-        server = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT, **group)
+    # Metal is new: an engine that fails on the Mac's GPU is started again on the processor
+    metal = plan["gpu"] and "metal" in backends() and not args.cpu
+
+    def start(cpu):
+        command = [sys.executable, str(ROOT / "app" / "cli.py"), "run", str(folder), "--port", str(args.port),
+                   *(["--ctx", str(args.ctx)] if args.ctx else []), *(["--cpu"] if cpu else []),
+                   *(["--igpu"] if args.igpu else []),
+                   *(["--force"] if args.force else []), *args.rest]
+        # a process group of its own: Ctrl+C in the chat stops a reply, not the engine
+        group = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt" else {"start_new_session": True}
+        with open(log, "ab" if cpu and metal else "wb") as out:
+            return subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT, **group)
+    server = start(args.cpu)
     job = tie_to_this_program(server)   # noqa: F841 (held open while the chat runs)
     try:
         while not (model := chat.running_model(args.port)):
             if server.poll() is not None:
-                raise Stop(f"{name} did not start. The end of {log}:\n{log_tail(log)}")
+                if not metal:
+                    raise Stop(f"{name} did not start. The end of {log}:\n{log_tail(log)}")
+                say(f"{name} did not start on the Mac's GPU, so it starts on the processor instead (slower). "
+                    f"The GPU's error is in {log}; please send it to us.")
+                metal = False
+                server = start(True)
+                job = tie_to_this_program(server)   # noqa: F841
             time.sleep(0.5)
         seen = [log.stat().st_size]
+        on_metal = metal
 
         def why():
-            start, seen[0] = seen[0], log.stat().st_size
-            return why_it_stopped(log, start)
+            start_at, seen[0] = seen[0], log.stat().st_size
+            reason = why_it_stopped(log, start_at)
+            if on_metal:   # the engine may have stopped, or answered with an error
+                reason = (reason + " " if reason else "") + (
+                    f"It was running on the Mac's GPU, which is new: to use the processor instead, run "
+                    f"sparecore chat {folder.name} --cpu, and please send us {log}.")
+            return reason
         chat.talk_to(args.port, model, why=why)
     finally:
         say("Stopping the model...")

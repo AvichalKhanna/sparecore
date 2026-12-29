@@ -867,6 +867,7 @@ static void qg_advise_ahead(Model *m, Qwen36Graph *g, int il, int row) {
 /* The shared expert of the batch on the GPU, into g->shared. */
 static int qg_shared_gpu(Model *m, Qwen36Graph *g, QgLayer *L, int rows) {
     int H = m->c.hidden, SI = m->c.shared_inter;
+    if (SI < 1) return 1;   /* Qwen3: no shared expert, g->shared stays zero (qg_rows) */
     return qg_shared_mm(g->sg, g->post, &L->sh_g, rows) && qg_shared_mm(g->su, g->post, &L->sh_u, rows) &&
            q36_silu_mul(g->sh, g->sg, g->su, rows * SI) && qg_shared_mm(g->shared, g->sh, &L->sh_d, rows) &&
            q36_shared_gate(g->scalar, g->post, L->sh_gate, rows, H) &&
@@ -877,6 +878,7 @@ static int qg_shared_gpu(Model *m, Qwen36Graph *g, QgLayer *L, int rows) {
  * the last sync left it, while the GPU runs the routed experts: 0 if the GPU
  * computes it. */
 static int qg_shared_cpu_start(Model *m, Qwen36Graph *g, QgLayer *L, int rows) {
+    if (m->c.shared_inter < 1) return 0;   /* no shared expert: the GPU computes the whole MoE */
 #if QCM_ON
     if (!qg_cpu(g, rows)) return 0;
     QcmShared *j = &g->cpu_shared;

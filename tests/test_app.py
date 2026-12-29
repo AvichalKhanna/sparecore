@@ -625,5 +625,42 @@ class Updates(unittest.TestCase):
             cli.install_kind = real
 
 
+class MetalFallback(unittest.TestCase):
+    """An engine that does not start on the Mac's GPU is started again on the processor, with one line saying so."""
+
+    def test_falls_back_to_the_processor(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        os.environ["SPARECORE_ENGINE_HOME"] = tmp.name
+        self.addCleanup(os.environ.pop, "SPARECORE_ENGINE_HOME")
+        commands, said, talked = [], [], []
+
+        class Engine:
+            def __init__(self, command, **kw):
+                commands.append(command)
+                self.failed = "--cpu" not in command   # the GPU's start fails, the processor's works
+                self._handle = 0
+
+            def poll(self):
+                return 1 if self.failed else None
+
+        def running(port, timeout=None):
+            return "tiny" if commands and "--cpu" in commands[-1] else None
+        patches = {(cli, "plan_start"): lambda args: (Path(tmp.name) / "tiny", "Tiny", None, {"gpu": True}),
+                   (cli, "backends"): lambda: ("metal",), (cli, "say"): said.append,
+                   (cli, "stop_server"): lambda server: None, (cli, "tie_to_this_program"): lambda server: None,
+                   (cli.subprocess, "Popen"): Engine, (chat, "running_model"): running,
+                   (chat, "talk_to"): lambda port, model, why=None: talked.append(why()), (cli.time, "sleep"): lambda s: None}
+        for (owner, name), value in patches.items():
+            self.addCleanup(setattr, owner, name, getattr(owner, name))
+            setattr(owner, name, value)
+        args = SimpleNamespace(model="tiny", port=8080, ctx=None, cpu=False, igpu=False, force=False, rest=[],
+                               dry_run=False, yes=False, link=False)
+        cli.chat_command(args)
+        self.assertEqual(["--cpu" in c for c in commands], [False, True])
+        self.assertTrue(any("did not start on the Mac's GPU" in line for line in said), said)
+        self.assertEqual(talked, [""])   # on the processor now: no GPU hint after a failed reply
+
+
 if __name__ == "__main__":
     unittest.main()
