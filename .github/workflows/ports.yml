@@ -15,10 +15,12 @@ jobs:
       matrix:
         os: [ubuntu-24.04, ubuntu-24.04-arm]
     runs-on: ${{ matrix.os }}
+    # Ubuntu 24.04's glslc is too old for the shaders (GL_EXT_integer_dot_product)
+    container: ubuntu:26.04
     timeout-minutes: 25
     steps:
+      - run: apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends build-essential python3 git ca-certificates libvulkan-dev glslc mesa-vulkan-drivers
       - uses: actions/checkout@v4
-      - run: sudo apt-get update && sudo apt-get install -y libvulkan-dev glslc mesa-vulkan-drivers
       - run: bash .github/run.sh make -j4 VK=1
         id: build
       - run: bash .github/run.sh make test VK=1

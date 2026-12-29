@@ -20,7 +20,8 @@ There is no download yet: build it from the source, then run `./sparecore chat M
 | Linux, no card | GCC, make, Python 3.10+ | `make` |
 | Mac with Apple Silicon | Xcode command line tools, Python 3.10+, `brew install libomp` | `make` |
 
-On Ubuntu the Vulkan parts are `sudo apt install libvulkan-dev glslc mesa-vulkan-drivers`.
+On Ubuntu 25.04 or newer the Vulkan parts are `sudo apt install libvulkan-dev glslc mesa-vulkan-drivers`. Older
+releases ship a `glslc` too old for the shaders: use the one in the Vulkan SDK (`make VK=1 GLSLC=/path/to/glslc`).
 
 What has been tested, all on small models made for the tests:
 
