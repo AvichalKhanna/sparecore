@@ -28,7 +28,7 @@ irm https://raw.githubusercontent.com/AvichalKhanna/sparecore/main/install.ps1 |
 **Mac with Apple Silicon, or Linux (new, experimental):** open a terminal and paste this. It builds SpareCore on your computer, which takes a minute or two:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/AvichalKhanna/sparecore/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/AvichalKhanna/sparecore/ports/install.sh | sh
 ```
 
 Then open a new terminal and start chatting:

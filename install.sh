@@ -15,8 +15,12 @@
 
 main() {
     set -eu
+    say "SpareCore engine installer"
+    # an exit the installer did not choose (set -e: a step failed without a message) says so, and where
+    step="checking this computer"
+    trap 'finish $?' EXIT
     repo=${SPARECORE_REPO:-https://github.com/AvichalKhanna/sparecore.git}
-    branch=${SPARECORE_BRANCH:-main}
+    branch=${SPARECORE_BRANCH:-ports}   # main gets the Mac and Linux installer once a Mac has built this
     dir=${SPARECORE_DIR:-$HOME/.sparecore}
     bin=${SPARECORE_BIN:-$HOME/.local/bin}
     dir=${dir%/}
@@ -112,12 +116,13 @@ Then run this installer again."
     new=$dir.new
     old=$dir.old
     rm -rf "$new" "$old"
-    trap 'rm -rf "$new"' EXIT
+    step="downloading the source"
     say "Downloading the source ($branch)"
     git clone -q --depth 1 --branch "$branch" "$repo" "$new" 2>/dev/null \
         || git clone -q --branch "$branch" "$repo" "$new" \
         || stop "the source could not be downloaded from $repo."
 
+    step="building the engine"
     jobs=$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)
     say "Building the engine${flags:+ ($flags)}. This takes a minute or two."
     # shellcheck disable=SC2086  # flags are words for make
@@ -141,6 +146,7 @@ Then run this installer again."
         # shellcheck disable=SC2086
         make -C "$new" PYTHON="$py" $flags $checks || stop "the engine got wrong answers on this computer. Please send us the lines above."
     fi
+    step="installing it"
     printf '%s\n' "$branch" >"$new/.sparecore-install"   # sparecore update and its version check read it
     version=$("$py" "$new/app/cli.py" --version) || stop "the program does not start on this computer."
 
@@ -150,7 +156,8 @@ Then run this installer again."
         stop "it could not be moved into $dir."
     fi
     rm -rf "$old"
-    trap - EXIT
+    new=
+    step=
 
     # --- the sparecore command, pinned to the Python found here
     mkdir -p "$bin"
@@ -200,7 +207,14 @@ say() { printf '\033[1;32m%s\033[0m\n' "$*"; }
 note() { printf '\033[1;33m%s\033[0m\n' "$*" >&2; }
 stop() {
     printf '\033[1;31mSpareCore engine was not installed: %s\033[0m\n' "$*" >&2
+    step=
     exit 1
+}
+finish() {
+    if [ -n "${new:-}" ]; then rm -rf "$new"; fi
+    if [ "$1" != 0 ] && [ -n "${step:-}" ]; then
+        printf '\033[1;31mSpareCore engine was not installed: it stopped while %s (code %s). The version you had, if any, still works. Please send us the lines above: https://github.com/AvichalKhanna/sparecore/issues\033[0m\n' "$step" "$1" >&2
+    fi
 }
 have() { command -v "$1" >/dev/null 2>&1; }
 
