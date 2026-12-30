@@ -649,22 +649,33 @@ def cleanup(args):
 
 
 BENCH = (("default", {}),
-         ("the earlier kernels", {"QWEN36_KQ": "0", "QWEN36_ROUTER4": "0", "QWEN36_ATTN_FUSE": "0", "QWEN36_FUSE": "0"}),
+         ("attention in one pass", {"QWEN36_ATTN_ONE": "1"}),
+         ("sum and norm merged", {"QWEN36_NORM_FUSE": "1"}),
+         ("router in one step", {"QWEN36_ROUTER_ONE": "1"}),
+         ("q, k and v in one step", {"QWEN36_QKV": "1"}),
+         ("steps side by side", {"QWEN36_CONCURRENT": "1"}),
+         ("gate and up together", {"QWEN36_GU_PAIR": "1"}),
+         ("one wait a token", {"QWEN36_TAIL": "1"}),
          ("8 rows a group", {"QWEN36_KR": "8"}),
-         ("each kernel timed (slow)", {"QWEN36_PROFILE": "1"}))
+         ("the earlier kernels", {"QWEN36_KQ": "0", "QWEN36_ROUTER4": "0", "QWEN36_ATTN_FUSE": "0", "QWEN36_FUSE": "0"}))
+BENCH_TOGETHER = "the faster ones together"   # the choices that beat the default, in one run
+BENCH_PROFILE = "each kernel timed (slow)"     # last, with the setting the bench keeps
 BENCH_PROMPT = "Write a long, detailed story about a lighthouse keeper and a storm. At least 600 words."
 
 
 def bench(args):
     """Each kernel choice in turn: the model started with it, one long answer, and the speed the engine measured
-    while writing (its decode line in the log). The same model, prompt and settings for all of them."""
+    while writing (its decode line in the log). The same model, prompt and settings for all of them. After all of
+    them: the ones faster than the default together, then each kernel timed with the setting kept."""
     if not args.model and not pick(args):
         return
     folder, name, _, plan = plan_start(args)
     log = home() / "bench.log"
     log.write_bytes(b"")   # this bench's runs, one after another
-    results, words = [], {}
-    for label, env in BENCH[:args.runs]:
+    results, words, envs = [], {}, {}
+
+    def run(label, env):
+        envs[label] = env
         # the last run's engine has to be gone first: two would fight over the memory
         until = time.monotonic() + 60
         while time.monotonic() < until and (any(p["name"].lower() == ENGINE_NAME for p in profiler.processes())
@@ -691,7 +702,7 @@ def bench(args):
             if not model:
                 say(f"  {name} did not start with this choice. The end of its log:\n{log_tail(log)}")
                 results.append((label, None))
-                continue
+                return
             say("  writing...")
             body = json.dumps({"model": model, "max_tokens": args.tokens, "stream": False, "temperature": 0,
                                "messages": [{"role": "user", "content": BENCH_PROMPT}]}).encode()
@@ -722,27 +733,46 @@ def bench(args):
         results.append((label, speed))
         if "QWEN36_PROFILE" not in env:
             say(f"  {label}: " + (f"{speed:.1f} words (tokens) a second" if speed else "no speed line in the log"))
-    say("\nResults (the engine's own measure while writing):")
+
+    for label, env in BENCH[:args.runs]:
+        run(label, env)
     first = words.get("default")
     same = lambda label: first is not None and words.get(label) == first
+    speeds = {label: speed for label, speed in results if speed}
+    base = speeds.get("default")
+    full = args.runs >= len(BENCH)
+    # the choices more than 1% faster than the default, with its answer, all at once
+    faster = [label for label, _ in BENCH[1:] if label != "the earlier kernels" and base and
+              speeds.get(label, 0) > base * 1.01 and same(label)]
+    if full and len(faster) > 1:
+        run(BENCH_TOGETHER, {k: v for label in faster for k, v in envs[label].items()})
+        speeds = {label: speed for label, speed in results if speed}
+    kept, best = {}, "default"
+    if full and base:
+        # the fastest choice whose answer starts as the default's becomes this computer's setting for chat and run
+        top, best = max((speed, label) for label, speed in speeds.items() if label == "default" or same(label))
+        if best != "default" and top > base * 1.02:
+            kept = envs[best]
+            set_config(tuned=dict(kept), tuned_label=best)
+        else:
+            best = "default"
+            set_config(tuned={}, tuned_label="default")
+        run(BENCH_PROFILE, {**kept, "QWEN36_PROFILE": "1"})
+    say("\nResults (the engine's own measure while writing):")
     for label, speed in results:
+        if label == BENCH_PROFILE:
+            continue
         say(f"  {label:36} " + (f"{speed:6.1f} tok/s" if speed else "     -") +
             ("" if label == "default" or not speed or same(label) else "   (its answer differs: not taken)"))
+    if BENCH_TOGETHER in envs:
+        say(f"  ({BENCH_TOGETHER}: " + ", ".join(faster) + ")")
     say(f"The log of every run: {log}")
-    # the fastest choice whose answer starts as the default's becomes this computer's setting for chat and run
-    if args.runs >= len(BENCH):
-        speeds = {label: speed for label, speed in results if speed}
-        base = speeds.get("default")
-        good = [(speed, label) for label, speed in speeds.items() if label == "default" or same(label)]
-        if base and good:
-            speed, label = max(good)
-            if label != "default" and speed > base * 1.02:
-                set_config(tuned=dict(dict(BENCH)[label]), tuned_label=label)
-                say(f"\nFrom now on sparecore chat and run use '{label}' on this computer ({speed:.1f} tok/s "
-                    f"against {base:.1f}). sparecore bench again measures afresh.")
-            else:
-                set_config(tuned={}, tuned_label="default")
-                say("\nThe default is the fastest here: it stays.")
+    if full and base:
+        if kept:
+            say(f"\nFrom now on sparecore chat and run use '{best}' on this computer ({speeds[best]:.1f} tok/s "
+                f"against {base:.1f}). sparecore bench again measures afresh.")
+        else:
+            say("\nThe default is the fastest here: it stays.")
 
 
 def remove(args):

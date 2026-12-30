@@ -75,6 +75,12 @@ int q36_gpu_wait_mark(int mark);
  * region every operation sees the results of the ones before it. */
 void q36_gpu_concurrent(int on);
 void q36_gpu_barrier(void);
+/* Between q36_gpu_auto_barriers(1) and (0) the operations go to a concurrent encoder with a barrier before each,
+ * so each still sees the ones before it, except inside a q36_gpu_together(1) .. (0) group: the operations of one
+ * group (one dispatch each, none reading what another writes) may run at the same time, after all the ones before
+ * the group. Outside auto barriers q36_gpu_together does nothing. */
+void q36_gpu_auto_barriers(int on);
+void q36_gpu_together(int on);
 /* q36_gpu_flush, and the GPU time of the batch in ms is added to *ms at the
  * next sync (COLI_TIMERS). */
 int q36_gpu_flush_timed(double *ms);
@@ -158,6 +164,12 @@ int q36_attn_kv(q36_tensor *kc, q36_tensor *vc, q36_tensor *k, q36_tensor *v, co
  * caches only). */
 #define Q36_ATTN_CHUNK 64
 int q36_attn(q36_tensor *out, q36_tensor *q, q36_tensor *kc, q36_tensor *vc, q36_tensor *scores, const q36_shape *s);
+/* Decode's attention of one row in one pass (fast mode, a KV head for every eight query heads, head_dim a multiple of
+ * 32 up to 256), with a second dispatch past 128 positions that adds up the parts, ceil((pos + 1) / 128) *
+ * q_heads * (head_dim + 2) floats of scratch. Not q36_attn's order of additions. 0, with nothing encoded, for
+ * another shape. */
+int q36_attn_decode(q36_tensor *out, q36_tensor *q, q36_tensor *kc, q36_tensor *vc, q36_tensor *scratch,
+                    const q36_shape *s);
 
 /* MoE. ids are int32. A NULL shared gate weight means a factor of 1. */
 /* Router projections are ordered in exact mode; fast mode uses the dense
@@ -185,6 +197,10 @@ int q36_scale_rows(q36_tensor *x, q36_tensor *s, int rows, int hidden);
 int q36_shared_gate_scale(q36_tensor *shared, q36_tensor *x, q36_tensor *w, int rows, int hidden);
 int q36_router_pick(q36_tensor *ids, q36_tensor *weights, q36_tensor *prob, q36_tensor *logits, q36_tensor *bias,
                     int rows, int experts, int topk);
+/* One row's router in one dispatch (fast mode): logits = w x for a float router w (experts rows of `in`), as
+ * q36_dot_f32 with QWEN36_ROUTER4 computes them, then q36_router_pick. 0, with nothing encoded, for another shape. */
+int q36_router_one(q36_tensor *ids, q36_tensor *weights, q36_tensor *prob, q36_tensor *logits, q36_tensor *bias,
+                   q36_tensor *x, q36_tensor *w, int in, int experts, int topk);
 
 /* Routed experts, by expert: hidden and inter multiples of 64, topk at most 8
  * (other shapes are refused). A slot holds planar int4 gate|up|down and, from
@@ -198,6 +214,10 @@ int q36_expert_down(q36_tensor *y, q36_tensor *h, q36_tensor *pairs, int first, 
                     q36_tensor *const slots[8], int rows, int hidden, int inter, int topk, size_t scales);
 int q36_expert_sum(q36_tensor *out, q36_tensor *y, q36_tensor *weights, q36_tensor *shared,
                    q36_tensor *residual, int rows, int hidden, int topk);
+/* q36_expert_sum, then normal = rmsnorm(out) * (1 + w) as q36_rmsnorm computes it for up to 8 rows, in one dispatch
+ * (fast mode, hidden % 4 == 0). 0, with nothing encoded, for another shape. */
+int q36_expert_sum_norm(q36_tensor *out, q36_tensor *normal, q36_tensor *y, q36_tensor *weights, q36_tensor *shared,
+                        q36_tensor *residual, q36_tensor *w, int rows, int hidden, int topk, float eps);
 
 /* GGUF matrices: the file's ggml blocks, read as they are (no second quantization). Rows of
  * Q8_0, Q2_K to Q6_K, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_NL or IQ4_XS blocks (ggml_quants.h's type ids); the bytes of a row
@@ -216,6 +236,11 @@ int q36_gq_dequant(q36_tensor *y, q36_tensor *w, int type, int rows, int in);
 /* y[r][o] = sum_i w[o][i] * x[r][i] for a float matrix (a GGUF's F32 router), with the CPU's
  * arithmetic (matmul_f32.h's dot_f32_lanes) in both modes. */
 int q36_dot_f32(q36_tensor *y, q36_tensor *x, q36_tensor *w, int rows, int in, int out);
+/* y[m] = scale[m] * w[m] x for n = 2 or 3 GGUF matrices of one row of x (in a multiple of 256), in one dispatch with
+ * the four-row decode kernels: q36_dot_gq's sums for one row there. 0, with nothing encoded, for a type or shape
+ * they do not take. */
+int q36_dot_gq3(q36_tensor *const y[3], q36_tensor *x, q36_tensor *const w[3], const int type[3], const float scale[3],
+                int in, const int out[3], int n);
 /* A GGUF layer's routed experts, bound and paired as for q36_expert_gate_up and q36_expert_down. A
  * slot holds gate (inter rows of hidden), up (the same) and down (hidden rows of inter) as the
  * file's rows, of the types of the layer's three tensors; sg, su and sd are the slots' ".scale"

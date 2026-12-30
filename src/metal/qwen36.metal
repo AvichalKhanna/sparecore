@@ -1607,24 +1607,13 @@ kernel void q36_router_softmax_fast(device float *logits [[buffer(0)]],
 }
 
 // q36_router_softmax_fast then q36_router_select_row in one dispatch (QWEN36_FUSE=1): the same operations in the
-// same order, so the same probabilities, experts and weights. 256 threads a row, E <= 256, no groups.
-kernel void q36_router_pick(device float *logits [[buffer(0)]],
-                            device const float *bias [[buffer(1)]],
-                            device float *prob [[buffer(2)]],
-                            device int *ids [[buffer(3)]],
-                            device float *weights [[buffer(4)]],
-                            constant q36_router_args &p [[buffer(5)]],
-                            uint row [[threadgroup_position_in_grid]],
-                            ushort tid [[thread_index_in_threadgroup]],
-                            ushort sg [[simdgroup_index_in_threadgroup]],
-                            ushort lane [[thread_index_in_simdgroup]]) {
-    threadgroup float maxima[8], sums[8];
-    threadgroup float4 vals4[64];
-    threadgroup float *vals = (threadgroup float *)vals4;
-    threadgroup int chosen[8];
-    threadgroup float val[8];
-    threadgroup uint counts[8];
-    if (row >= p.rows) return;
+// same order, so the same probabilities, experts and weights. 256 threads a row, E <= 256, no groups. The
+// threadgroup arrays are the kernel's (q36_router_pick, q36_router_one): maxima, sums, chosen, val and counts 8
+// each, vals E floats on a 16-byte boundary.
+inline void q36_pick_row(device float *logits, device const float *bias, device float *prob, device int *ids,
+                         device float *weights, constant q36_router_args &p, uint row, ushort tid, ushort sg,
+                         ushort lane, threadgroup float *maxima, threadgroup float *sums, threadgroup float *vals,
+                         threadgroup int *chosen, threadgroup float *val, threadgroup uint *counts) {
     device float *l = logits + ulong(row) * p.E, *pr = prob + ulong(row) * p.E;
     float mx = -1e30f;
     for (uint e = tid; e < p.E; e += 256) {
@@ -1692,6 +1681,67 @@ kernel void q36_router_pick(device float *logits [[buffer(0)]],
             weights[route + k] = total > 0 ? val[k] / total : val[k];
         }
     }
+}
+
+kernel void q36_router_pick(device float *logits [[buffer(0)]],
+                            device const float *bias [[buffer(1)]],
+                            device float *prob [[buffer(2)]],
+                            device int *ids [[buffer(3)]],
+                            device float *weights [[buffer(4)]],
+                            constant q36_router_args &p [[buffer(5)]],
+                            uint row [[threadgroup_position_in_grid]],
+                            ushort tid [[thread_index_in_threadgroup]],
+                            ushort sg [[simdgroup_index_in_threadgroup]],
+                            ushort lane [[thread_index_in_simdgroup]]) {
+    threadgroup float maxima[8], sums[8];
+    threadgroup float4 vals4[64];
+    threadgroup int chosen[8];
+    threadgroup float val[8];
+    threadgroup uint counts[8];
+    if (row >= p.rows) return;
+    q36_pick_row(logits, bias, prob, ids, weights, p, row, tid, sg, lane, maxima, sums, (threadgroup float *)vals4,
+                 chosen, val, counts);
+}
+
+// Decode's router in one dispatch (QWEN36_ROUTER_ONE=1): a float router's logits for one row (p.H inputs) as
+// q36_dot_f32_r4 computes them, 4 outputs a SIMD group in turn, then q36_router_pick's softmax and choice on the same
+// threadgroup. One threadgroup of 256 threads, E <= 256, H % 4 == 0.
+kernel void q36_router_one(device const float *w [[buffer(0)]],
+                           device const float *x [[buffer(1)]],
+                           device float *logits [[buffer(2)]],
+                           device const float *bias [[buffer(3)]],
+                           device float *prob [[buffer(4)]],
+                           device int *ids [[buffer(5)]],
+                           device float *weights [[buffer(6)]],
+                           constant q36_router_args &p [[buffer(7)]],
+                           ushort tid [[thread_index_in_threadgroup]],
+                           ushort sg [[simdgroup_index_in_threadgroup]],
+                           ushort lane [[thread_index_in_simdgroup]]) {
+    threadgroup float maxima[8], sums[8];
+    threadgroup float4 vals4[64];
+    threadgroup int chosen[8];
+    threadgroup float val[8];
+    threadgroup uint counts[8];
+    const uint n4 = p.H / 4;
+    device const float4 *x4 = (device const float4 *)x;
+    for (uint o0 = 4 * uint(sg); o0 < p.E; o0 += 32) {
+        device const float4 *w0 = (device const float4 *)(w + ulong(min(o0, p.E - 1)) * p.H);
+        device const float4 *w1 = (device const float4 *)(w + ulong(min(o0 + 1, p.E - 1)) * p.H);
+        device const float4 *w2 = (device const float4 *)(w + ulong(min(o0 + 2, p.E - 1)) * p.H);
+        device const float4 *w3 = (device const float4 *)(w + ulong(min(o0 + 3, p.E - 1)) * p.H);
+        float4 a = 0;
+        for (uint i = lane; i < n4; i += 32) {
+            float4 xv = x4[i];
+            a += float4(dot(xv, w0[i]), dot(xv, w1[i]), dot(xv, w2[i]), dot(xv, w3[i]));
+        }
+        for (uint r = 0; r < 4; r++) {
+            float s = simd_sum(a[r]);
+            if (lane == 0 && o0 + r < p.E) logits[o0 + r] = s;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_device);
+    q36_pick_row(logits, bias, prob, ids, weights, p, 0, tid, sg, lane, maxima, sums, (threadgroup float *)vals4,
+                 chosen, val, counts);
 }
 
 // q36_router_select without groups (G == 1), one threadgroup per row: every
@@ -1931,6 +1981,47 @@ kernel void q36_expert_sum(device const float *y [[buffer(0)]],
     sum += shared[i];
     sum = residual[i] + sum;
     out[i] = sum;
+}
+
+// Decode's q36_expert_sum and the next norm in one dispatch (QWEN36_NORM_FUSE=1): out as q36_expert_sum writes it, then
+// normal = rmsnorm(out) * (1 + w) as q36_rmsnorm_wide computes it (the next layer's input norm, or the final one).
+// A threadgroup of 256 a row, H % 4 == 0, 16-byte aligned rows.
+struct q36_sum_norm_args { uint H, K, rows; float eps; };
+kernel void q36_expert_sum_norm(device const float *y [[buffer(0)]],
+                                device const float *weights [[buffer(1)]],
+                                device const float *shared [[buffer(2)]],
+                                device const float *residual [[buffer(3)]],
+                                device float *out [[buffer(4)]],
+                                device const float *w [[buffer(5)]],
+                                device float *normal [[buffer(6)]],
+                                constant q36_sum_norm_args &p [[buffer(7)]],
+                                uint row [[threadgroup_position_in_grid]],
+                                ushort tid [[thread_index_in_threadgroup]],
+                                ushort sg [[simdgroup_index_in_threadgroup]],
+                                ushort lane [[thread_index_in_simdgroup]]) {
+    threadgroup float part[8];
+    if (row >= p.rows) return;
+    const uint n4 = p.H / 4;
+    const ulong at = ulong(row) * n4;
+    device const float4 *y4 = (device const float4 *)y, *sh4 = (device const float4 *)shared + at,
+                        *r4 = (device const float4 *)residual + at, *w4 = (device const float4 *)w;
+    device const float *wt = weights + ulong(row) * p.K;
+    device float4 *o4 = (device float4 *)out + at, *n4p = (device float4 *)normal + at;
+    float4 s4 = 0;
+    for (uint j = tid; j < n4; j += 256) {
+        float4 sum = 0;
+        for (uint k = 0; k < p.K; k++) sum = sum + wt[k] * y4[(ulong(row) * p.K + k) * n4 + j];
+        sum += sh4[j];
+        sum = r4[j] + sum;
+        o4[j] = sum;
+        s4 = fma(sum, sum, s4);
+    }
+    float ss = simd_sum((s4.x + s4.y) + (s4.z + s4.w));
+    if (lane == 0) part[sg] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    ss = ((part[0] + part[1]) + (part[2] + part[3])) + ((part[4] + part[5]) + (part[6] + part[7]));
+    float r = 1.0f / sqrt(ss / float(p.H) + p.eps);
+    for (uint j = tid; j < n4; j += 256) n4p[j] = o4[j] * r * (1.0f + w4[j]);
 }
 
 // ---------------------------------------------------------------------------
@@ -2841,6 +2932,93 @@ kernel void q36_attn_gqa_reduce(device const float *s [[buffer(0)]],
     out[i] = sum;
 }
 
+// Decode's attention in one pass (QWEN36_ATTN_ONE=1): scores, softmax and values together, the softmax kept running
+// (its maximum and sum updated every 32 positions). A threadgroup takes one KV head and Q36_DEC_PART positions, a SIMD
+// group each of its 8 query heads, a lane a position for the scores and hd / 32 columns for the values. With one
+// part the output is written here; else each part leaves its sums, maximum and total (hd + 2 floats a head) in
+// part[], and q36_attn_dec_merge adds them up. Grid (ceil(n / Q36_DEC_PART), kv), 256 threads; hd % 32 == 0, hd <= 256.
+#define Q36_DEC_PART 128
+template <typename KV>
+kernel void q36_attn_dec(device const float *q [[buffer(0)]],
+                         device const KV *kc [[buffer(1)]],
+                         device const KV *vc [[buffer(2)]],
+                         device float *out [[buffer(3)]],
+                         device float *part [[buffer(4)]],
+                         constant q36_state_args &p [[buffer(5)]],
+                         uint2 tg [[threadgroup_position_in_grid]],
+                         uint2 ntg [[threadgroups_per_grid]],
+                         ushort sg [[simdgroup_index_in_threadgroup]],
+                         ushort lane [[thread_index_in_simdgroup]]) {
+    threadgroup float4 qs4[8 * 64];
+    const uint kh = tg.y, t0 = tg.x * Q36_DEC_PART, n = p.pos + 1, h = kh * 8 + sg, D = p.hd / 32;
+    if (kh >= p.kv || t0 >= n) return;
+    threadgroup float *qv = (threadgroup float *)qs4 + uint(sg) * p.hd;
+    for (uint d = lane; d < p.hd; d += 32) qv[d] = q[ulong(h) * p.hd + d];
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    const float scale = 1.f / sqrt(float(p.hd));
+    const uint end = min(n, t0 + Q36_DEC_PART);
+    float m = -1e30f, l = 0, acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    for (uint b = t0; b < end; b += 32) {
+        const uint t = b + lane;
+        float sc = -1e30f;
+        if (t < end) {
+            device const KV *kr = kc + (ulong(kh) * p.cap + t) * p.hd;
+            float a = 0;
+            for (uint d = 0; d < p.hd; d += 4)
+                a += dot(float4(*(device const vec<KV, 4> *)(kr + d)), *(threadgroup const float4 *)(qv + d));
+            sc = a * scale;
+        }
+        const float mn = max(m, simd_max(sc));   // position b is below end: a real score
+        const float c = exp(m - mn);
+        const float pr = t < end ? exp(sc - mn) : 0.f;
+        l = l * c + simd_sum(pr);
+        for (uint i = 0; i < D; i++) acc[i] *= c;
+        const uint cnt = min(32u, end - b);
+        for (uint j = 0; j < cnt; j++) {
+            const float pj = simd_shuffle(pr, ushort(j));
+            device const KV *vr = vc + (ulong(kh) * p.cap + b + j) * p.hd + lane;
+            for (uint i = 0; i < D; i++) acc[i] = fma(pj, float(vr[32 * i]), acc[i]);
+        }
+        m = mn;
+    }
+    if (ntg.x == 1) {
+        const float inv = 1.f / l;
+        for (uint i = 0; i < D; i++) out[ulong(h) * p.hd + lane + 32 * i] = acc[i] * inv;
+    } else {
+        device float *pp = part + (ulong(tg.x) * p.qh + h) * (p.hd + 2);
+        for (uint i = 0; i < D; i++) pp[lane + 32 * i] = acc[i];
+        if (lane == 0) {
+            pp[p.hd] = m;
+            pp[p.hd + 1] = l;
+        }
+    }
+}
+template [[host_name("q36_attn_dec")]] kernel void q36_attn_dec<float>(device const float *, device const float *,
+        device const float *, device float *, device float *, constant q36_state_args &, uint2, uint2, ushort, ushort);
+template [[host_name("q36_attn_dec_half")]] kernel void q36_attn_dec<half>(device const float *, device const half *,
+        device const half *, device float *, device float *, constant q36_state_args &, uint2, uint2, ushort, ushort);
+
+// q36_attn_dec's parts added up: out[h][d] = sum_c acc_c[d] e^(m_c - M) / sum_c l_c e^(m_c - M), M the largest
+// maximum. A thread an output (qh * hd).
+kernel void q36_attn_dec_merge(device const float *part [[buffer(0)]],
+                               device float *out [[buffer(1)]],
+                               constant q36_state_args &p [[buffer(2)]],
+                               uint i [[thread_position_in_grid]]) {
+    if (i >= p.qh * p.hd) return;
+    const uint h = i / p.hd, d = i % p.hd, parts = (p.pos + Q36_DEC_PART) / Q36_DEC_PART;
+    const ulong row = ulong(p.qh) * (p.hd + 2);
+    device const float *pp = part + ulong(h) * (p.hd + 2);
+    float mx = -1e30f;
+    for (uint c = 0; c < parts; c++) mx = max(mx, pp[c * row + p.hd]);
+    float num = 0, den = 0;
+    for (uint c = 0; c < parts; c++) {
+        const float f = exp(pp[c * row + p.hd] - mx);
+        num = fma(pp[c * row + d], f, num);
+        den = fma(pp[c * row + p.hd + 1], f, den);
+    }
+    out[i] = num / den;
+}
+
 // ---------------------------------------------------------------------------
 // GGUF matrices: ggml blocks as the file holds them, decoded where they are
 // read (no second quantization). A row is a run of blocks of one type; a step
@@ -3645,14 +3823,17 @@ inline float q36_iq4xs_dot(device const uchar *blk, uint ib, uint il, thread con
     return float(*(device const half *)blk) * float(ls) * acc;
 }
 
-// A lane's parts of rows first .. first + KR - 1 (each at most last) of the matrix at w (rb bytes a row) with x
-// (nb blocks of 256): s[r] += part. Q4_K, Q6_K and IQ4_XS as llama.cpp's kernels; every other type the decoders
-// read a lane a step (32 weights) through q36_gq_step, the step's x kept for the KR rows.
+// A lane's parts of KR rows of t's type (rb bytes a row) with x (nb blocks of 256): s[r] += part. Rows r < split are
+// rows first + r of the matrix at w, the others rows first + r - split of the matrix at w2, each at most last.
+// Q4_K, Q6_K and IQ4_XS as llama.cpp's kernels; every other type the decoders read a lane a step (32 weights)
+// through q36_gq_step, the step's x kept for the KR rows.
 template <uint KR>
-inline void q36_kq_rows(uint t, device const uchar *w, ulong rb, uint first, uint last, device const float *x, uint nb,
-                        ushort lane, thread float *s, threadgroup const float *kv, device const int *tab) {
+inline void q36_kq_rows2(uint t, device const uchar *w, device const uchar *w2, ulong rb, uint first, uint last,
+                         uint split, device const float *x, uint nb, ushort lane, thread float *s,
+                         threadgroup const float *kv, device const int *tab) {
     device const uchar *rows[KR];
-    for (uint r = 0; r < KR; r++) rows[r] = w + ulong(min(first + r, last)) * rb;
+    for (uint r = 0; r < KR; r++)
+        rows[r] = r < split ? w + ulong(min(first + r, last)) * rb : w2 + ulong(min(first + r - split, last)) * rb;
     if (t != Q36_GQ_IQ4_XS && t != Q36_GQ_Q4_K && t != Q36_GQ_Q6_K) {
         for (uint q = lane; q < nb * 8; q += 32) {
             float4 xv[8];
@@ -3707,6 +3888,13 @@ inline void q36_kq_rows(uint t, device const uchar *w, ulong rb, uint first, uin
             for (uint r = 0; r < KR; r++) s[r] += q36_q6k_dot(rows[r] + 210 * ulong(ib), ip, l0, yv);
         }
     }
+}
+
+// rows first .. first + KR - 1 (each at most last) of the matrix at w (rb bytes a row)
+template <uint KR>
+inline void q36_kq_rows(uint t, device const uchar *w, ulong rb, uint first, uint last, device const float *x, uint nb,
+                        ushort lane, thread float *s, threadgroup const float *kv, device const int *tab) {
+    q36_kq_rows2<KR>(t, w, w, rb, first, last, KR, x, nb, lane, s, kv, tab);
 }
 
 // the IQ4 values in threadgroup memory, before any SIMD group returns (64 threads a threadgroup)
@@ -3790,6 +3978,72 @@ kernel void q36_expert_down_kq(device const float *h [[buffer(0)]], device const
     for (uint k = 0; k < Q36_KR; k++) {
         float v = simd_sum(s[k]);
         if (lane == 0 && o0 + k < p.H) out[o0 + k] = v * p.sd[0];
+    }
+}
+
+// Two or three matrices of one row of x in one dispatch (QWEN36_QKV=1: attention's q, k and v, DeltaNet's qkv and z):
+// q36_dot_kq's sums for each, the SIMD groups numbered across them, groups[m] = ceil(out[m] / Q36_KR) for matrix m
+// (0 for none). Any type q36_kq_rows reads, each matrix its own.
+struct q36_kq3_args { uint in, type[3], rb[3], out[3], groups[3]; float scale[3]; };
+kernel void q36_dot_kq3(device const uchar *w0 [[buffer(0)]], device const uchar *w1 [[buffer(1)]],
+                        device const uchar *w2 [[buffer(2)]], device const int *tab [[buffer(3)]],
+                        device const float *x [[buffer(4)]], device float *y0 [[buffer(5)]],
+                        device float *y1 [[buffer(6)]], device float *y2 [[buffer(7)]],
+                        constant q36_kq3_args &p [[buffer(8)]],
+                        uint tg [[threadgroup_position_in_grid]],
+                        ushort lane [[thread_index_in_simdgroup]],
+                        ushort sgi [[simdgroup_index_in_threadgroup]], ushort nsg [[simdgroups_per_threadgroup]],
+                        ushort tid [[thread_index_in_threadgroup]]) {
+    Q36_KQ_TABLE;
+    uint g = tg * nsg + sgi, m = 0;
+    if (g >= p.groups[0]) {
+        g -= p.groups[0];
+        m = 1;
+        if (g >= p.groups[1]) {
+            g -= p.groups[1];
+            m = 2;
+            if (g >= p.groups[2]) return;
+        }
+    }
+    device const uchar *w = m == 0 ? w0 : m == 1 ? w1 : w2;
+    device float *y = m == 0 ? y0 : m == 1 ? y1 : y2;
+    const uint o0 = g * Q36_KR, out = p.out[m];
+    const float scale = p.scale[m];
+    float s[Q36_KR] = {0, 0, 0, 0};
+    q36_kq_rows<Q36_KR>(p.type[m], w, p.rb[m], o0, out - 1, x, p.in / 256, lane, s, kv, tab);
+    for (uint r = 0; r < Q36_KR; r++) {
+        float sum = simd_sum(s[r]);
+        if (lane == 0 && o0 + r < out) y[o0 + r] = scale != 1.f ? sum * scale : sum;
+    }
+}
+
+// q36_expert_gate_up_kq with gate and up read together (QWEN36_GU_PAIR=1): a SIMD group takes outputs i0 and i0 + 1,
+// their gate rows and up rows in one q36_kq_rows2 pass, x loaded once for the four. Gate and up of one type.
+kernel void q36_expert_gate_up_kqp(device const float *x [[buffer(0)]], device const int *ids [[buffer(1)]],
+                                   device float *h [[buffer(2)]], constant q36_expert_gq_args &p [[buffer(3)]],
+                                   device const uchar *base [[buffer(4)]], constant q36_expert_ids_args &r [[buffer(5)]],
+                                   device const int *tab [[buffer(12)]], uint2 tg [[threadgroup_position_in_grid]],
+                                   ushort lane [[thread_index_in_simdgroup]],
+                                   ushort sgi [[simdgroup_index_in_threadgroup]],
+                                   ushort nsg [[simdgroups_per_threadgroup]],
+                                   ushort tid [[thread_index_in_threadgroup]]) {
+    Q36_KQ_TABLE;
+    if (tg.y >= p.n) return;
+    uint choice = p.first + tg.y, i0 = (tg.x * nsg + sgi) * 2;
+    if (i0 >= p.I) return;
+    int e = ids[choice];
+    device float *out = h + ulong(choice) * p.I;
+    if (e < 0 || uint(e) >= r.E) {
+        if (lane < 2 && i0 + lane < p.I) out[i0 + lane] = 0.f;
+        return;
+    }
+    device const uchar *w = base + ulong(e) * r.stride;
+    device const float *row = x + ulong(choice / p.K) * p.H;
+    float s[4] = {0, 0, 0, 0};   // gate i0, i0 + 1, then up i0, i0 + 1
+    q36_kq_rows2<4>(p.tg, w, w + p.up, p.rbg, i0, p.I - 1, 2, row, p.H / 256, lane, s, kv, tab);
+    for (uint k = 0; k < 2; k++) {
+        float gs = simd_sum(s[k]) * p.sg[0], us = simd_sum(s[k + 2]) * p.su[0];
+        if (lane == 0 && i0 + k < p.I) out[i0 + k] = gs / (1.f + exp(-gs)) * us;
     }
 }
 

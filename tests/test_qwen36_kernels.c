@@ -1800,9 +1800,147 @@ static void test_dot_f32(int rows, int in, int out) {
     if (!ok) { printf("%-34s FAIL  refused\n", name); g_failures++; }
     else check_bits(name, F(y), cpu, n);
     snprintf(name, sizeof name, "dot_f32 %dx%d->%d fast", rows, in, out);
-    check_bits(name, F(yf), cpu, n);
+    if (rows == 1) {   /* one row: q36_dot_f32_r4 (QWEN36_ROUTER4, on by default), another order of additions */
+        double *ref = malloc(n * sizeof(double)), *mag = malloc(n * sizeof(double));
+        for (int o = 0; o < out; o++) {
+            double s = 0, m = 0;
+            for (int i = 0; i < in; i++) {
+                double v = (double)F(w)[(size_t)o * in + i] * F(x)[i];
+                s += v;
+                m += fabs(v);
+            }
+            ref[o] = s;
+            mag[o] = m + 1e-12;
+        }
+        check(name, F(yf), ref, mag, n, 3e-5);
+        free(ref); free(mag);
+    } else check_bits(name, F(yf), cpu, n);
     free(cpu);
     q36_tensor_free(w); q36_tensor_free(x); q36_tensor_free(y); q36_tensor_free(yf);
+    test_set_exact(saved);
+}
+
+/* ---- decode's merged steps (the QWEN36_* choices of qwen36_graph.h), fast mode --------------------------- */
+
+/* q36_attn_decode against the exact kernels on a float cache holding the same values (halves rounded first) */
+static void test_attn_decode(int pos, int hd, int half) {
+    int saved = g_test_exact, qh = 16, kv = 2, cap = pos + 3;
+    q36_shape s = {0};
+    s.rows = 1; s.q_heads = qh; s.kv_heads = kv; s.head_dim = hd; s.q_head_dim = hd; s.pos = pos; s.cap = cap;
+    size_t nq = (size_t)qh * hd, ncache = (size_t)kv * cap * hd, parts = ((size_t)pos + 128) / 128;
+    q36_tensor *query = rand_tensor(nq, 1.0f), *kf = rand_tensor(ncache, 1.0f), *vf = rand_tensor(ncache, 1.0f);
+    q36_tensor *kh = q36_tensor_new(ncache * 2), *vh = q36_tensor_new(ncache * 2);
+    _Float16 *k16 = q36_tensor_data(kh), *v16 = q36_tensor_data(vh);
+    for (size_t i = 0; half && i < ncache; i++) {
+        k16[i] = (_Float16)F(kf)[i]; F(kf)[i] = (float)k16[i];
+        v16[i] = (_Float16)F(vf)[i]; F(vf)[i] = (float)v16[i];
+    }
+    q36_tensor *exact = q36_tensor_new(nq * 4), *one = q36_tensor_new(nq * 4);
+    q36_tensor *scratch = q36_tensor_new(parts * qh * (hd + 2) * 4);
+    test_set_exact(1);
+    int ok = q36_attn(exact, query, kf, vf, NULL, &s);
+    test_set_exact(0);
+    ok = q36_attn_decode(one, query, half ? kh : kf, half ? vh : vf, scratch, &s) && ok;
+    sync_or_die();
+    char name[96];
+    snprintf(name, sizeof name, "attn one pass %s hd=%d ctx=%d", half ? "half" : "float", hd, pos + 1);
+    if (!ok) { printf("%-34s FAIL  refused\n", name); g_failures++; }
+    else {
+        double *ref = malloc(sizeof(double) * nq);
+        for (size_t i = 0; i < nq; i++) ref[i] = F(exact)[i];
+        check(name, F(one), ref, NULL, nq, 1e-4);
+        free(ref);
+    }
+    q36_tensor_free(query); q36_tensor_free(kf); q36_tensor_free(vf); q36_tensor_free(kh); q36_tensor_free(vh);
+    q36_tensor_free(exact); q36_tensor_free(one); q36_tensor_free(scratch);
+    test_set_exact(saved);
+}
+
+/* q36_router_one against q36_dot_f32 then q36_router_pick: the same experts, weights and probabilities */
+static void test_router_one(int in, int E, int K) {
+    int saved = g_test_exact;
+    test_set_exact(0);
+    q36_tensor *w = rand_tensor((size_t)E * in, 0.05f), *x = rand_tensor((size_t)in, 1.0f);
+    q36_tensor *bias = rand_tensor((size_t)E, 0.1f);
+    q36_tensor *l1 = q36_tensor_new((size_t)E * 4), *p1 = q36_tensor_new((size_t)E * 4);
+    q36_tensor *i1 = q36_tensor_new((size_t)K * 4), *w1 = q36_tensor_new((size_t)K * 4);
+    q36_tensor *l2 = q36_tensor_new((size_t)E * 4), *p2 = q36_tensor_new((size_t)E * 4);
+    q36_tensor *i2 = q36_tensor_new((size_t)K * 4), *w2 = q36_tensor_new((size_t)K * 4);
+    int ok = q36_dot_f32(l1, x, w, 1, in, E) && q36_router_pick(i1, w1, p1, l1, bias, 1, E, K);
+    int one = q36_router_one(i2, w2, p2, l2, bias, x, w, in, E, K);
+    sync_or_die();
+    char name[96];
+    snprintf(name, sizeof name, "router one step %d->%d top %d", in, E, K);
+    if (!ok || !one) { printf("%-34s FAIL  refused\n", name); g_failures++; }
+    else {
+        double *ref = malloc(sizeof(double) * E);
+        check_ints(name, q36_tensor_data(i2), q36_tensor_data(i1), (size_t)K);
+        for (int k = 0; k < K; k++) ref[k] = F(w1)[k];
+        check("  its weights", F(w2), ref, NULL, (size_t)K, 1e-5);
+        for (int e = 0; e < E; e++) ref[e] = F(p1)[e];
+        check("  its probabilities", F(p2), ref, NULL, (size_t)E, 1e-5);
+        free(ref);
+    }
+    q36_tensor *t[] = {w, x, bias, l1, p1, i1, w1, l2, p2, i2, w2};
+    for (size_t k = 0; k < sizeof t / sizeof t[0]; k++) q36_tensor_free(t[k]);
+    test_set_exact(saved);
+}
+
+/* q36_expert_sum_norm against q36_expert_sum then q36_rmsnorm */
+static void test_expert_sum_norm(int rows, int H, int K) {
+    int saved = g_test_exact;
+    test_set_exact(0);
+    size_t cells = (size_t)rows * H;
+    q36_tensor *y = rand_tensor(cells * K, 1.0f), *wts = rand_tensor((size_t)rows * K, 0.5f);
+    q36_tensor *shared = rand_tensor(cells, 0.5f), *resid = rand_tensor(cells, 2.0f), *w = rand_tensor((size_t)H, 0.5f);
+    q36_tensor *o1 = q36_tensor_new(cells * 4), *n1 = q36_tensor_new(cells * 4);
+    q36_tensor *o2 = q36_tensor_new(cells * 4), *n2 = q36_tensor_new(cells * 4);
+    int ok = q36_expert_sum(o1, y, wts, shared, resid, rows, H, K) && q36_rmsnorm(n1, o1, w, rows, H, 1e-6f, 0);
+    int one = q36_expert_sum_norm(o2, n2, y, wts, shared, resid, w, rows, H, K, 1e-6f);
+    sync_or_die();
+    char name[96];
+    snprintf(name, sizeof name, "experts' sum + norm %dx%d top %d", rows, H, K);
+    if (!ok || !one) { printf("%-34s FAIL  refused\n", name); g_failures++; }
+    else {
+        double *ref = malloc(sizeof(double) * cells);
+        for (size_t i = 0; i < cells; i++) ref[i] = F(o1)[i];
+        check(name, F(o2), ref, NULL, cells, 1e-6);
+        for (size_t i = 0; i < cells; i++) ref[i] = F(n1)[i];
+        check("  its norm", F(n2), ref, NULL, cells, 1e-5);
+        free(ref);
+    }
+    q36_tensor *t[] = {y, wts, shared, resid, w, o1, n1, o2, n2};
+    for (size_t k = 0; k < sizeof t / sizeof t[0]; k++) q36_tensor_free(t[k]);
+    test_set_exact(saved);
+}
+
+/* q36_dot_gq3 against q36_dot_gq for each matrix (one row, fast mode) */
+static void test_gq3(int t0, int t1, int t2, int in, int o0, int o1, int o2, int n) {
+    int saved = g_test_exact;
+    test_set_exact(0);
+    int type[3] = {t0, t1, t2}, out[3] = {o0, o1, o2};
+    float scale[3] = {1.f, 0.5f, 1.25f};
+    q36_tensor *x = rand_tensor((size_t)in, 1.0f), *w[3] = {0}, *y[3] = {0}, *r[3] = {0};
+    int ok = 1;
+    for (int m = 0; m < n; m++) {
+        w[m] = gq_rand_rows(type[m], out[m], in);
+        y[m] = q36_tensor_new((size_t)out[m] * 4);
+        r[m] = q36_tensor_new((size_t)out[m] * 4);
+        ok = ok && q36_dot_gq(r[m], x, w[m], type[m], scale[m], 1, in, out[m]);
+    }
+    int one = q36_dot_gq3(y, x, w, type, scale, in, out, n);
+    sync_or_die();
+    for (int m = 0; m < n; m++) {
+        char name[96];
+        snprintf(name, sizeof name, "%d matrices at once: %s %d->%d", n, gq_type_name(type[m]), in, out[m]);
+        if (!ok || !one) { printf("%-34s FAIL  refused\n", name); g_failures++; continue; }
+        double *ref = malloc(sizeof(double) * out[m]);
+        for (int o = 0; o < out[m]; o++) ref[o] = F(r[m])[o];
+        check(name, F(y[m]), ref, NULL, (size_t)out[m], 1e-5);
+        free(ref);
+    }
+    q36_tensor_free(x);
+    for (int m = 0; m < n; m++) { q36_tensor_free(w[m]); q36_tensor_free(y[m]); q36_tensor_free(r[m]); }
     test_set_exact(saved);
 }
 
@@ -2226,6 +2364,18 @@ int main(void) {
     test_dot_f32(1, 2048, 256);                  /* the router */
     test_dot_f32(9, 2048, 256);
     test_dot_f32(3, 75, 9);                      /* lanes past the inputs, a tail */
+    test_attn_decode(5, 128, 1);                 /* Qwen3's heads: one part */
+    test_attn_decode(300, 128, 1);               /* three parts, merged */
+    test_attn_decode(127, 256, 0);               /* Qwen3.6's heads, a float cache, one full part */
+    test_attn_decode(2000, 256, 1);
+    test_router_one(2048, 128, 8);               /* Qwen3-30B-A3B */
+    test_router_one(2048, 256, 8);               /* Qwen3.6-35B-A3B */
+    test_router_one(64, 10, 3);                  /* outputs past a group of 4 */
+    test_expert_sum_norm(1, 2048, 8);
+    test_expert_sum_norm(3, 1024, 4);
+    test_gq3(GQ_Q4_K, GQ_Q4_K, GQ_Q6_K, 2048, 4096, 512, 512, 3);    /* attention's q, k and v */
+    test_gq3(GQ_IQ4_XS, GQ_Q8_0, GQ_Q5_K, 2048, 4096, 37, 512, 3);   /* the general path, a short matrix */
+    test_gq3(GQ_Q8_0, GQ_IQ2_XXS, 0, 2048, 8192, 4096, 0, 2);       /* DeltaNet's qkv and z */
     test_gq_refusals();
     test_gq_experts(2048, 512, 8, 40, 1, GQ_Q4_K, GQ_Q4_K, GQ_Q5_K, 0);    /* the 35B's layers, decode */
     test_gq_experts(2048, 512, 8, 40, 9, GQ_Q4_K, GQ_Q4_K, GQ_Q6_K, 1);    /* its last layers, ".scale" factors */

@@ -62,6 +62,10 @@ struct Qwen36Graph {
     q36_tensor *logits, *prob, *ids, *weights, *sg, *su, *sh, *shared, *scalar;
     q36_tensor *pairs, *eh, *ey;                /* routed experts: choices by expert, h and y per choice */
     q36_tensor *last, *head_out;
+    q36_tensor *final_ln;                       /* the final norm's weights, for QWEN36_TAIL */
+    int normed;                                 /* the layer whose input norm `normal` holds already (QWEN36_NORM_FUSE),
+                                                 * else -1 */
+    int tail_normed;                            /* `last` holds the final norm already (QWEN36_NORM_FUSE with TAIL) */
     q36_tensor *ahead, *ahead_logits;           /* decode: the next layer's router on this residual */
     q36_tensor *scores;                         /* attention scores, see qg_scores */
     size_t slot_scales;                         /* byte offset of the scales in a slot */
@@ -439,7 +443,8 @@ static void qg_free(Model *m) {
     free(g->L);
     qg_dense_free(&g->head);
     qg_free_rows(g);
-    q36_tensor *t[] = {g->last, g->head_out, g->ahead, g->ahead_logits, g->scores, g->last_rows, g->head_rows};
+    q36_tensor *t[] = {g->last, g->head_out, g->final_ln, g->ahead, g->ahead_logits, g->scores, g->last_rows,
+                       g->head_rows};
     for (size_t k = 0; k < sizeof(t) / sizeof(t[0]); k++) q36_tensor_free(t[k]);
     qg_dense_free(&g->mtp_fc);
     free(g->h_rows); free(g->mtp_pend);
@@ -530,6 +535,7 @@ static int qg_create(Model *m) {
     if (!g) return 0;
     m->graph = g;
     g->guess_layer = -1;                        /* nothing guessed before the first decode step */
+    g->normed = -1;
     /* Fast mode keeps the KV cache in halves where its kernels read them. */
     q36_shape kvs = {0};
     kvs.q_heads = c->q_heads; kvs.kv_heads = c->kv_heads; kvs.head_dim = c->head_dim;
@@ -609,7 +615,8 @@ static int qg_create(Model *m) {
             for (size_t k = 0; k < sizeof(w) / sizeof(w[0]); k++) qw_free(w[k]);
         }
     }
-    if (!m->final_norm || !qg_dense(g, &m->lm_head, &g->head)) goto failed;
+    if (!m->final_norm || !qg_dense(g, &m->lm_head, &g->head) || !(g->final_ln = qg_upload(m->final_norm, (size_t)H)))
+        goto failed;
     if (m->mtp) {
         if (!qg_dense(g, &m->mtp_fc, &g->mtp_fc) || !(g->mtp_pend = malloc((size_t)Q36_SPEC_ROWS * H * sizeof(float))))
             goto failed;
@@ -953,14 +960,62 @@ static int qg_attn_fuse(void) {
     return on;
 }
 
-static int qg_shared_gpu(Model *m, Qwen36Graph *g, QgLayer *L, int rows) {
-    int H = m->c.hidden, SI = m->c.shared_inter;
-    if (SI < 1) return 1;   /* Qwen3: no shared expert, g->shared stays zero (qg_rows) */
-    if (!(qg_shared_mm(g->sg, g->post, &L->sh_g, rows) && qg_shared_mm(g->su, g->post, &L->sh_u, rows) &&
-          q36_silu_mul(g->sh, g->sg, g->su, rows * SI) && qg_shared_mm(g->shared, g->sh, &L->sh_d, rows))) return 0;
+/* Decode's choices that `sparecore bench` compares, off unless set to 1, fast mode only (30 December 2026, not yet
+ * measured; each a dispatch or more fewer a layer, or a shorter wait):
+ *   QWEN36_ATTN_ONE    the attention in one pass (q36_attn_decode) instead of scores, softmax, values and their sum
+ *   QWEN36_NORM_FUSE   the experts' sum and the next layer's input norm (or the final norm) in one dispatch
+ *   QWEN36_ROUTER_ONE  a float router's logits, softmax and choice in one dispatch (q36_router_one)
+ *   QWEN36_QKV         attention's q, k and v, DeltaNet's qkv and z, in one dispatch (q36_dot_gq3)
+ *   QWEN36_CONCURRENT  steps that do not depend on each other at the same time: q, k and v (DeltaNet's qkv, z and
+ *                      its decay), the shared expert beside the routed ones (q36_gpu_auto_barriers)
+ *   QWEN36_TAIL        the final norm on the GPU: one wait a token instead of two, and the GPU starts after the
+ *                      first layer
+ * QWEN36_GU_PAIR (gate and up of an expert read together) is the GPU layer's (q36_experts_gq_ids). */
+static int qg_choice(const char *name, int *on) {
+    if (*on < 0) {
+        const char *v = getenv(name);
+        *on = v && !strcmp(v, "1") && !q36_gpu_is_exact();
+    }
+    return *on;
+}
+static int qg_attn_one(void) { static int on = -1; return qg_choice("QWEN36_ATTN_ONE", &on); }
+static int qg_norm_fuse(void) { static int on = -1; return qg_choice("QWEN36_NORM_FUSE", &on); }
+static int qg_router_one(void) { static int on = -1; return qg_choice("QWEN36_ROUTER_ONE", &on); }
+static int qg_qkv(void) { static int on = -1; return qg_choice("QWEN36_QKV", &on); }
+static int qg_concurrent(void) { static int on = -1; return qg_choice("QWEN36_CONCURRENT", &on); }
+static int qg_tail(void) { static int on = -1; return qg_choice("QWEN36_TAIL", &on); }
+
+/* QWEN36_QKV: y0 = w0 x, y1 = w1 x and with w2, y2 = w2 x for one row in one dispatch, when all are a GGUF's blocks
+ * of one input width; 0 with nothing encoded otherwise (the caller computes them one by one). */
+static int qg_mm_many(q36_tensor *y0, const QgDense *w0, q36_tensor *y1, const QgDense *w1, q36_tensor *y2,
+                      const QgDense *w2, q36_tensor *x) {
+    const QgDense *w[3] = {w0, w1, w2};
+    q36_tensor *y[3] = {y0, y1, y2}, *q[3] = {0};
+    int n = w2 ? 3 : 2, type[3] = {0}, out[3] = {0};
+    float scale[3] = {1, 1, 1};
+    for (int i = 0; i < n; i++) {
+        if (!w[i]->gq || w[i]->type == GQ_F32 || w[i]->in != w0->in) return 0;
+        q[i] = w[i]->q; type[i] = w[i]->type; out[i] = w[i]->out; scale[i] = w[i]->gs;
+    }
+    if (!q36_dot_gq3(y, x, q, type, scale, w0->in, out, n)) return 0;
+    qg_gguf_products += (unsigned long long)n;
+    return 1;
+}
+
+/* The shared expert's gate (sigmoid(post . sh_gate), times the output), after its down projection. */
+static int qg_shared_scale(Model *m, Qwen36Graph *g, QgLayer *L, int rows) {
+    int H = m->c.hidden;
     if (qg_fuse() && !L->sh_gate) return 1;   /* a factor of 1 */
     if (qg_fuse() && q36_shared_gate_scale(g->shared, g->post, L->sh_gate, rows, H)) return 1;
     return q36_shared_gate(g->scalar, g->post, L->sh_gate, rows, H) && q36_scale_rows(g->shared, g->scalar, rows, H);
+}
+
+static int qg_shared_gpu(Model *m, Qwen36Graph *g, QgLayer *L, int rows) {
+    int SI = m->c.shared_inter;
+    if (SI < 1) return 1;   /* Qwen3: no shared expert, g->shared stays zero (qg_rows) */
+    return qg_shared_mm(g->sg, g->post, &L->sh_g, rows) && qg_shared_mm(g->su, g->post, &L->sh_u, rows) &&
+           q36_silu_mul(g->sh, g->sg, g->su, rows * SI) && qg_shared_mm(g->shared, g->sh, &L->sh_d, rows) &&
+           qg_shared_scale(m, g, L, rows);
 }
 
 /* The shared expert on the CPU's matrix unit (qwen36_cpu_mm.h), from post as
@@ -1300,16 +1355,39 @@ static int qg_moe_resident(Model *m, Qwen36Graph *g, int il, int rows, FILE *lf)
 static int qg_moe_ids(Model *m, Qwen36Graph *g, int il, int rows) {
     Cfg *c = &m->c;
     const GqExp *x = &m->gqx[il];
-    int H = c->hidden, I = c->inter, K = c->topk;
+    QgLayer *L = &g->L[il];
+    int H = c->hidden, I = c->inter, K = c->topk, SI = c->shared_inter, ok;
     q36_gq_experts t = {x->hg, x->hu, x->hd, {0}, {0}, {0}};
     for (int j = 0; j < 8; j++) t.sg[j] = t.su[j] = t.sd[j] = 1.f;   /* qg_resident_open: no scale factors */
     qg_gguf_experts++;
-    return (c->shared_inter < 1 || qg_shared_gpu(m, g, &g->L[il], rows)) &&
-           q36_expert_gate_up_gq_ids(g->eh, g->post, g->ids, 0, rows * K, g->res[il], (uint64_t)x->stride,
-                                     c->n_experts, rows, H, I, K, &t) &&
-           q36_expert_down_gq_ids(g->ey, g->eh, g->ids, 0, rows * K, g->res[il], (uint64_t)x->stride, c->n_experts,
-                                  rows, H, I, K, &t) &&
-           q36_expert_sum(g->x, g->ey, g->weights, g->shared, g->sum, rows, H, K) && qg_cut(g, 2);
+#define QG_GATE_UP() q36_expert_gate_up_gq_ids(g->eh, g->post, g->ids, 0, rows * K, g->res[il], (uint64_t)x->stride, \
+                                               c->n_experts, rows, H, I, K, &t)
+#define QG_DOWN() q36_expert_down_gq_ids(g->ey, g->eh, g->ids, 0, rows * K, g->res[il], (uint64_t)x->stride, \
+                                         c->n_experts, rows, H, I, K, &t)
+    if (SI > 0 && qg_concurrent()) {
+        /* the shared expert beside the routed ones: its gate and up with their gate and up, its SwiGLU with
+         * their down, then its down and gate */
+        q36_gpu_together(1);
+        ok = qg_shared_mm(g->sg, g->post, &L->sh_g, rows) && qg_shared_mm(g->su, g->post, &L->sh_u, rows) &&
+             QG_GATE_UP();
+        q36_gpu_together(1);
+        ok = ok && q36_silu_mul(g->sh, g->sg, g->su, rows * SI) && QG_DOWN();
+        q36_gpu_together(0);
+        ok = ok && qg_shared_mm(g->shared, g->sh, &L->sh_d, rows) && qg_shared_scale(m, g, L, rows);
+    } else
+        ok = (SI < 1 || qg_shared_gpu(m, g, L, rows)) && QG_GATE_UP() && QG_DOWN();
+#undef QG_GATE_UP
+#undef QG_DOWN
+    /* QWEN36_NORM_FUSE: the sum and the next layer's input norm (with QWEN36_TAIL after the last layer, the final
+     * norm, qg_forward) in one dispatch */
+    int next = il + 1 < c->n_layers, fused = 0;
+    if (ok && qg_norm_fuse() && (next || (qg_tail() && !m->mtp))) {
+        fused = q36_expert_sum_norm(g->x, next ? g->normal : g->last, g->ey, g->weights, g->shared, g->sum,
+                                    next ? g->L[il + 1].in_ln : g->final_ln, rows, H, K, c->eps);
+        if (fused && next) g->normed = il + 1;
+        else if (fused) g->tail_normed = 1;
+    }
+    return ok && (fused || q36_expert_sum(g->x, g->ey, g->weights, g->shared, g->sum, rows, H, K)) && qg_cut(g, 2);
 }
 
 /* Non-owning base pointers or owned small tensor-view descriptors. Never copy
@@ -1443,7 +1521,10 @@ static int qg_trunk(Model *m, Qwen36Graph *g, QgTrunk *t, int il, int rows, int 
     q36_shape s = {rows, H, c->q_heads, c->kv_heads, c->head_dim, c->q_head_dim, c->rotary_dim,
                    c->dn_vheads, c->dn_kheads, c->dn_kdim, c->dn_vdim, c->dn_convk, c->dn_conv_dim, pos, g->cap,
                    snap, g_dn_tiled, g_ssm_a_direct};
-    int ok = q36_rmsnorm(t->normal, t->x, L->in_ln, rows, H, c->eps, 0), width;
+    /* QWEN36_NORM_FUSE: the layer before wrote this layer's input norm with its sum (qg_moe_ids) */
+    int pre = g->normed == il && t->normal == g->normal && t->x == g->x;
+    g->normed = -1;
+    int ok = pre || q36_rmsnorm(t->normal, t->x, L->in_ln, rows, H, c->eps, 0), width;
     const QgDense *wo;
     q36_tensor *attn_out = t->tmp;
     const int gated = c->q_head_dim > c->head_dim;   /* Qwen3.5/3.6: q carries the output gate's half */
@@ -1457,9 +1538,13 @@ static int qg_trunk(Model *m, Qwen36Graph *g, QgTrunk *t, int il, int rows, int 
                   q36_dot_i8_heads(t->query, t->normal, L->q.q, L->q.sc, rows, H, width, c->head_dim, c->q_head_dim);
         /* the query half goes to the GPU now: after the mark it had only the short input norm */
         if (cpu) ok = ok && q36_gpu_flush() && qg_mm(t->key, t->normal, &L->k, rows) && qg_mm(t->p2, t->normal, &L->v, rows);
-        else
+        else if (!(ok && rows == 1 && qg_qkv() &&
+                   qg_mm_many(t->p0, &L->q, t->p1, &L->k, t->p2, &L->v, t->normal))) {
+            q36_gpu_together(qg_concurrent());
             ok = ok && qg_mm(t->p0, t->normal, &L->q, rows) && qg_mm(t->p1, t->normal, &L->k, rows) &&
                  qg_mm(t->p2, t->normal, &L->v, rows);
+            q36_gpu_together(0);
+        }
         /* the split, the heads' norms, the rotation and the cache's write in one dispatch (qg_attn_fuse) */
         int prepped = ok && !cpu && qg_attn_fuse() &&
                       q36_attn_prep(t->query, t->gate, t->key, L->kc, L->vc, t->p0, t->p1, t->p2, L->qn, L->kn,
@@ -1476,7 +1561,9 @@ static int qg_trunk(Model *m, Qwen36Graph *g, QgTrunk *t, int il, int rows, int 
         int arows = cpu ? qg_cpu_attn_rows(g, c, rows, pos) : 0, amark = arows && ok ? q36_gpu_mark() : 0;
         q36_shape sa = s;
         if (amark) sa.rows = rows - arows;
-        ok = ok && q36_attn(t->core, t->query, L->kc, L->vc, g->scores, &sa) &&
+        int one = ok && rows == 1 && !amark && qg_attn_one() &&
+                  q36_attn_decode(t->core, t->query, L->kc, L->vc, g->scores, &sa);
+        ok = ok && (one || q36_attn(t->core, t->query, L->kc, L->vc, g->scores, &sa)) &&
              (!cpu || qg_cpu_gate(g, t->gate, t->normal, &L->q, rows, c->head_dim, c->q_head_dim, mark)) &&
              (!amark || qg_cpu_attention(g, L, t, &s, rows - arows, amark)) &&
              (!gated || q36_gate(t->tmp, t->core, t->gate, rows * width, 0));
@@ -1488,10 +1575,14 @@ static int qg_trunk(Model *m, Qwen36Graph *g, QgTrunk *t, int il, int rows, int 
         int cpu = qg_cpu(g, rows), mark = cpu ? q36_gpu_mark() : 0;
         /* qkv goes to the GPU at once: after the mark it had only the short input norm, and
          * idled about 0.3 ms while the rest was encoded (673 times in an 8192-token prompt) */
-        ok = ok && (!cpu || mark) && qg_mm(t->p0, t->normal, &L->qkv, rows) && (!cpu || q36_gpu_flush()) &&
-             (cpu || qg_mm(t->p1, t->normal, &L->z, rows)) &&
-             q36_dn_aux(t->decay, t->beta, t->normal, L->a, L->b, L->alog, L->dt, &s) &&
-             (qg_verify_rows(g) && rows == g->verify ? qg_dn_rows(m, L, t, &s) :
+        /* QWEN36_QKV: qkv and z in one dispatch; QWEN36_CONCURRENT: qkv, z and the decay at the same time */
+        int two = ok && !cpu && rows == 1 && qg_qkv() && qg_mm_many(t->p0, &L->qkv, t->p1, &L->z, NULL, NULL, t->normal);
+        q36_gpu_together(!cpu && qg_concurrent());
+        ok = ok && (!cpu || mark) && (two || (qg_mm(t->p0, t->normal, &L->qkv, rows) && (!cpu || q36_gpu_flush()) &&
+                                              (cpu || qg_mm(t->p1, t->normal, &L->z, rows)))) &&
+             q36_dn_aux(t->decay, t->beta, t->normal, L->a, L->b, L->alog, L->dt, &s);
+        q36_gpu_together(0);
+        ok = ok && (qg_verify_rows(g) && rows == g->verify ? qg_dn_rows(m, L, t, &s) :
               q36_dn_conv(t->conv, L->ring, t->p0, L->conv, L->snap_ring, &s) && q36_dn_l2(t->qk, t->conv, &s) &&
               q36_dn_delta(t->core, L->state, t->qk, t->conv, t->decay, t->beta, L->snap_state, &s)) &&
              q36_rmsnorm(t->normout, t->core, L->norm, rows * c->dn_vheads, c->dn_vdim, c->eps, 1) &&
@@ -1507,6 +1598,14 @@ static int qg_trunk(Model *m, Qwen36Graph *g, QgTrunk *t, int il, int rows, int 
      * experts it will choose, so qg_moe can start reading them early. The two
      * routers go in one dispatch. */
     const QgDense *next = il + 1 < c->n_layers ? &g->L[il + 1].router : NULL;
+    /* QWEN36_ROUTER_ONE: a decode step's float router, its softmax and choice in one dispatch */
+    if (ok && rows == 1 && !decode_ahead && !g->verify && groups == 1 && qg_router_one() && L->router.gq &&
+        L->router.type == GQ_F32 && L->router.out == c->n_experts &&
+        q36_router_one(t->ids, t->weights, t->prob, t->logits, L->bias, t->post, L->router.q, L->router.in, c->n_experts,
+                       c->topk)) {
+        qg_gguf_products++;
+        return qg_cut(g, 4);
+    }
     if (ok && decode_ahead && rows == 1 && next)   /* a GGUF's two routers in two dispatches */
         ok = q36_rmsnorm(g->ahead, t->sum, g->L[il + 1].post_ln, 1, H, c->eps, 0) &&
              (L->router.gq ? qg_router(t->logits, t->post, &L->router, 1) &&
@@ -1617,7 +1716,8 @@ static int qg_layer_ids(Model *m, Qwen36Graph *g, int il, int rows, int pos, FIL
         g->dump_x = g->x;
         g->dump_row = rows - 1;
     }
-    return ok && (il % 4 != 3 || q36_gpu_flush());
+    /* QWEN36_TAIL: also after the first layer, so the GPU starts while the rest of the token is encoded */
+    return ok && ((il % 4 != 3 && !(il == 0 && qg_tail())) || q36_gpu_flush());
 }
 
 #include "qwen36_prefill_stream.h"
@@ -1849,6 +1949,8 @@ static int qg_forward(Model *m, const int *ids, int S, int pos, float *logits, F
     g->vadv_n = 0;
     g->guess_layer = -1;                        /* a forward's guesses are its own (QWEN36_FAST_GUESSED) */
     g->guess_n = 0;
+    g->normed = -1;                             /* QWEN36_NORM_FUSE's norms are a step's own */
+    g->tail_normed = 0;
     g->defer_decode_advice = S == 1 && pos > 0;
     int R = S > 1 && !verify ? qg_prompt_rows() : S;
     /* A prompt's last layer runs whole for its last row only; with the MTP head, for the rows whose final
@@ -1883,6 +1985,9 @@ static int qg_forward(Model *m, const int *ids, int S, int pos, float *logits, F
             L->spec_state[0] = s; L->spec_ring[0] = r;
         }
     QgPrompt lp = {0};
+    /* QWEN36_CONCURRENT: a decode step with every expert in memory in a concurrent encoder (q36_gpu_auto_barriers) */
+    int auto_barriers = step && g->resident && qg_concurrent();
+    if (auto_barriers) q36_gpu_auto_barriers(1);
     if (ok && S > g->rows && g->stream_enabled && !q36_gpu_is_exact())
         ok = qg_prompt_layers(m, ids, S, pos, lf, &lp, &rows);
     else for (int s0 = 0; ok && s0 < S; s0 += rows) {
@@ -1910,10 +2015,14 @@ static int qg_forward(Model *m, const int *ids, int S, int pos, float *logits, F
     /* The final norm is the CPU engine's double sum of squares. The head
      * runs on the GPU, with ordered sums in exact mode and vector sums in
      * fast mode. It costs one more wait for the GPU per forward (also with every expert in memory, whose decode
-     * keeps these bits). */
+     * keeps these bits). QWEN36_TAIL: a decode step with every expert in memory computes the final norm on the GPU
+     * (its float sum, q36_rmsnorm's) in the same batch as the layers, so it waits for the GPU once. */
+    int tail = step && qg_tail() && g->resident && !m->mtp && !lf && rows == 1 && !lp.x;
     if (step) t_enc = now_s();
-    ok = q36_gpu_sync() && ok;
-    qg_settle(m, g, ok);
+    if (!tail) {
+        ok = q36_gpu_sync() && ok;
+        qg_settle(m, g, ok);
+    }
     qas_clear(&g->ahead_advice);
     g->defer_decode_advice = 0;
     g->snap_rows = 0;
@@ -1930,11 +2039,16 @@ static int qg_forward(Model *m, const int *ids, int S, int pos, float *logits, F
                   : qg_keep(g, q36_tensor_data(g->x), S - rows, rows, lo, H);
     int nl = verify ? S : 1;                    /* rows whose logits come back */
     q36_tensor *last = verify ? g->last_rows : g->last, *out = verify ? g->head_rows : g->head_out;
-    for (int r = 0; ok && r < nl; r++)
+    if (tail) ok = ok && (g->tail_normed || q36_rmsnorm(last, g->x, g->final_ln, 1, H, c->eps, 0));
+    else for (int r = 0; ok && r < nl; r++)
         rmsnorm_row((float *)q36_tensor_data(last) + (size_t)r * H,
                     (const float *)q36_tensor_data(g->x) + (size_t)(rows - nl + r) * H, m->final_norm, H, c->eps);
+    g->tail_normed = 0;
     qg_prompt_done(g, &lp);
-    ok = ok && qg_mm(out, last, &g->head, nl) && qg_cut(g, 5) && q36_gpu_sync();
+    ok = ok && qg_mm(out, last, &g->head, nl) && qg_cut(g, 5);
+    ok = q36_gpu_sync() && ok;
+    if (tail) qg_settle(m, g, ok);
+    if (auto_barriers) q36_gpu_auto_barriers(0);
     if (ok) memcpy(logits, q36_tensor_data(out), (size_t)nl * c->vocab * sizeof(float));
     if (step) {
         if (qg_profiling()) q36_gpu_profile(0);
