@@ -2,7 +2,7 @@
 # Installs SpareCore engine for this user on macOS (Apple Silicon) or Linux. It builds the engine here, from the source,
 # for this computer: no sudo, nothing outside its own folder, the sparecore command and one PATH line.
 #
-#   curl -fsSL https://raw.githubusercontent.com/AvichalKhanna/sparecore/main/install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/AvichalKhanna/sparecore/ports/install.sh | sh
 #
 # Set before running, all optional:
 #   SPARECORE_DIR     the folder to install into (default ~/.sparecore)
