@@ -69,7 +69,7 @@ enum {
     K_EXPERT_GATE_UP_GQ_IDST, K_EXPERT_DOWN_GQ_IDST, K_ADD_RMSNORM_WIDE, K_SHARED_GATE_SCALE, K_ROUTER_PICK,
     K_DOT_KQ, K_EXPERT_GATE_UP_KQ, K_EXPERT_DOWN_KQ, K_ATTN_PREP, K_ATTN_PREP_HALF, K_DOT_F32_R4,
     K_DOT_KQ8, K_EXPERT_GATE_UP_KQ8, K_EXPERT_DOWN_KQ8, K_ATTN_DEC, K_ATTN_DEC_HALF, K_ATTN_DEC_MERGE,
-    K_EXPERT_SUM_NORM, K_ROUTER_ONE, K_DOT_KQ3, K_EXPERT_GATE_UP_KQP, K_COUNT
+    K_EXPERT_SUM_NORM, K_ROUTER_ONE, K_DOT_KQ3, K_EXPERT_GATE_UP_KQP, K_DOT_KQS, K_DOT_KQ3S, K_COUNT
 };
 static const char *const q36_kernel_names[K_COUNT] = {
     "q36_rmsnorm", "q36_rmsnorm_fast", "q36_dot_i8", "q36_gate", "q36_add",
@@ -103,7 +103,7 @@ static const char *const q36_kernel_names[K_COUNT] = {
     "q36_router_pick", "q36_dot_kq", "q36_expert_gate_up_kq", "q36_expert_down_kq",
     "q36_attn_prep", "q36_attn_prep_half", "q36_dot_f32_r4", "q36_dot_kq8", "q36_expert_gate_up_kq8",
     "q36_expert_down_kq8", "q36_attn_dec", "q36_attn_dec_half", "q36_attn_dec_merge", "q36_expert_sum_norm",
-    "q36_router_one", "q36_dot_kq3", "q36_expert_gate_up_kqp",
+    "q36_router_one", "q36_dot_kq3", "q36_expert_gate_up_kqp", "q36_dot_kqs", "q36_dot_kq3s",
 };
 
 static id<MTLDevice> g_device;
@@ -721,6 +721,19 @@ static int q36_kr(void) {
         kr = v && !strcmp(v, "8") ? 8 : 4;
     }
     return kr;
+}
+
+/* QWEN36_KQ_SPLIT=2, 4 or 8: a dense matrix of at most Q36_SPLIT_OUT outputs (attention's, not the vocabulary's) with
+ * that many SIMD groups splitting each 4 rows' blocks (q36_dot_kqs, q36_dot_kq3s); 0 (the default) one SIMD group */
+#define Q36_SPLIT_OUT 65536
+static int q36_kq_split(void) {
+    static int n = -1;
+    if (n < 0) {
+        const char *v = getenv("QWEN36_KQ_SPLIT");
+        n = v ? atoi(v) : 0;
+        if (n != 2 && n != 4 && n != 8) n = 0;
+    }
+    return n;
 }
 
 /* every type the decoders read (q36_gq_step): Q8_0, Q2_K .. Q6_K, IQ2_XXS, IQ2_XS, IQ3_XXS, IQ4_NL, IQ3_S, IQ2_S,
@@ -1350,14 +1363,19 @@ int q36_attn(q36_tensor *out, q36_tensor *q, q36_tensor *kc, q36_tensor *vc, q36
     return 1;
 }
 
-#define Q36_DEC_PART 128   /* metal/qwen36.metal's */
 int q36_attn_decode(q36_tensor *out, q36_tensor *q, q36_tensor *kc, q36_tensor *vc, q36_tensor *scratch,
                     const q36_shape *s) {
     uint64_t qh = (uint64_t)s->q_heads, kv = (uint64_t)s->kv_heads, hd = (uint64_t)s->head_dim;
     if (g_exact || s->rows != 1 || !kv || qh != 8 * kv || hd % 32 || hd > 256 || s->pos < 0 || s->pos >= s->cap)
         return 0;
     uint64_t es = q36_kv_bytes(kc, s), cache = kv * (uint64_t)s->cap * hd * es;
-    uint64_t parts = ((uint64_t)s->pos + Q36_DEC_PART) / Q36_DEC_PART;
+    /* positions a threadgroup: 128, or fewer (a multiple of 32) so that there are 64 threadgroups or more over the KV
+     * heads; a short context has as many threadgroups as its 32-position steps */
+    uint64_t n = (uint64_t)s->pos + 1, want = (64 + kv - 1) / kv;
+    uint64_t span = (n + want - 1) / want;
+    span = span < 32 ? 32 : span > 128 ? 128 : (span + 31) / 32 * 32;
+    uint64_t parts = (n + span - 1) / span;
+    uint32_t span32 = (uint32_t)span;
     int kernel = es == F4 ? K_ATTN_DEC : K_ATTN_DEC_HALF;
     if (!q36_fits(q, qh * hd * F4) || !q36_fits(out, qh * hd * F4) || !q36_fits(kc, cache) || !q36_fits(vc, cache) ||
         (parts > 1 && !q36_fits(scratch, parts * qh * (hd + 2) * F4)) || (kc->offset | vc->offset) % 16 ||
@@ -1369,12 +1387,14 @@ int q36_attn_decode(q36_tensor *out, q36_tensor *q, q36_tensor *kc, q36_tensor *
         q36_bind(e, q, 0); q36_bind(e, kc, 1); q36_bind(e, vc, 2); q36_bind(e, out, 3);
         q36_bind(e, parts > 1 ? scratch : out, 4);
         [e setBytes:&p length:sizeof(p) atIndex:5];
+        [e setBytes:&span32 length:sizeof(span32) atIndex:6];
         [e dispatchThreadgroups:MTLSizeMake((NSUInteger)parts, (NSUInteger)kv, 1)
           threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         if (parts > 1) {
             e = q36_encoder(K_ATTN_DEC_MERGE);
             q36_bind(e, scratch, 0); q36_bind(e, out, 1);
             [e setBytes:&p length:sizeof(p) atIndex:2];
+            [e setBytes:&span32 length:sizeof(span32) atIndex:3];
             q36_threads(e, qh * hd);
         }
     }
@@ -1753,7 +1773,10 @@ int q36_dot_gq(q36_tensor *y, q36_tensor *x, q36_tensor *w, int type, float scal
         }
         int kq = rows == 1 && q36_kq_on() && q36_kq_type(type) && in % 256 == 0 &&
                  g_pipe[K_DOT_KQ].maxTotalThreadsPerThreadgroup >= 64;
-        int k = g_exact ? K_DOT_GQ_EXACT : kq ? (q36_kr() == 8 && g_pipe[K_DOT_KQ8].maxTotalThreadsPerThreadgroup >= 64 ? K_DOT_KQ8 : K_DOT_KQ)
+        int split = kq && out <= Q36_SPLIT_OUT && q36_kq_split() &&
+                    g_pipe[K_DOT_KQS].maxTotalThreadsPerThreadgroup >= (NSUInteger)(32 * q36_kq_split()) ? q36_kq_split() : 0;
+        int k = g_exact ? K_DOT_GQ_EXACT : split ? K_DOT_KQS
+                : kq ? (q36_kr() == 8 && g_pipe[K_DOT_KQ8].maxTotalThreadsPerThreadgroup >= 64 ? K_DOT_KQ8 : K_DOT_KQ)
                 : rows == 1 && a.lpr == 32 ? (one ? K_DOT_GQ_ROW32 : K_DOT_GQ_ROW32_R4)
                 : rows <= 8 ? K_DOT_GQ_VEC
                 : g_pipe[K_DOT_GQ_MM].maxTotalThreadsPerThreadgroup >= 128 ? K_DOT_GQ_MM : K_DOT_GQ_EXACT;
@@ -1765,6 +1788,9 @@ int q36_dot_gq(q36_tensor *y, q36_tensor *x, q36_tensor *w, int type, float scal
             [e setThreadgroupMemoryLength:32 * 32 * F4 atIndex:0];      /* the x tile */
             [e dispatchThreadgroups:MTLSizeMake((NSUInteger)(rows + 31) / 32, (NSUInteger)(out + 127) / 128, 1)
               threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        } else if (k == K_DOT_KQS) {
+            [e dispatchThreadgroups:MTLSizeMake((NSUInteger)((out + 3) / 4), 1, 1)
+              threadsPerThreadgroup:MTLSizeMake((NSUInteger)(32 * split), 1, 1)];
         } else if (k == K_DOT_KQ || k == K_DOT_KQ8) {
             q36_groups_kq(e, (uint64_t)out, 1, k == K_DOT_KQ8 ? 8 : 4);
         } else if (k == K_DOT_GQ_ROW32_R4) {
@@ -1817,13 +1843,19 @@ int q36_dot_gq3(q36_tensor *const y[3], q36_tensor *x, q36_tensor *const w[3], c
         groups += a.groups[m];
     }
     @autoreleasepool {
-        id<MTLComputeCommandEncoder> e = q36_encoder(K_DOT_KQ3);
+        int split = q36_kq_split() && g_pipe[K_DOT_KQ3S].maxTotalThreadsPerThreadgroup >= (NSUInteger)(32 * q36_kq_split())
+                    ? q36_kq_split() : 0;
+        id<MTLComputeCommandEncoder> e = q36_encoder(split ? K_DOT_KQ3S : K_DOT_KQ3);
         for (int m = 0; m < 3; m++) q36_bind(e, w[m < n ? m : 0], (NSUInteger)m);
         [e setBuffer:g_gq_table offset:0 atIndex:3];
         q36_bind(e, x, 4);
         for (int m = 0; m < 3; m++) q36_bind(e, y[m < n ? m : 0], (NSUInteger)(5 + m));
         [e setBytes:&a length:sizeof(a) atIndex:8];
-        [e dispatchThreadgroups:MTLSizeMake((NSUInteger)((groups + 1) / 2), 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        if (split)
+            [e dispatchThreadgroups:MTLSizeMake((NSUInteger)groups, 1, 1)
+              threadsPerThreadgroup:MTLSizeMake((NSUInteger)(32 * split), 1, 1)];
+        else
+            [e dispatchThreadgroups:MTLSizeMake((NSUInteger)((groups + 1) / 2), 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
     }
     return 1;
 }

@@ -658,6 +658,9 @@ BENCH = (("default", {}),
          ("one wait a token", {"QWEN36_TAIL": "1"}),
          ("8 rows a group", {"QWEN36_KR": "8"}),
          ("4-row kernels for every type", {"QWEN36_KQ": "all"}),
+         ("dense rows split in 2", {"QWEN36_KQ_SPLIT": "2"}),
+         ("dense rows split in 4", {"QWEN36_KQ_SPLIT": "4"}),
+         ("dense rows split in 8", {"QWEN36_KQ_SPLIT": "8"}),
          ("the earlier kernels", {"QWEN36_KQ": "0", "QWEN36_ROUTER4": "0", "QWEN36_ATTN_FUSE": "0", "QWEN36_FUSE": "0"}))
 BENCH_TOGETHER = "the faster ones together"   # the choices that beat the default, in one run
 BENCH_PROFILE = "each kernel timed (slow)"     # last, with the setting the bench keeps
@@ -746,6 +749,8 @@ def bench(args):
     faster = [label for label, _ in BENCH[1:] if label != "the earlier kernels" and base and
               speeds.get(label, 0) > base * 1.01 and same(label)]
     if full and len(faster) > 1:
+        # slowest first, so where two set the same thing (the split's width) the faster one's value stays
+        faster.sort(key=lambda label: speeds[label])
         run(BENCH_TOGETHER, {k: v for label in faster for k, v in envs[label].items()})
         speeds = {label: speed for label, speed in results if speed}
     kept, best = {}, "default"
@@ -759,11 +764,11 @@ def bench(args):
             best = "default"
             set_config(tuned={}, tuned_label="default")
         run(BENCH_PROFILE, {**kept, "QWEN36_PROFILE": "1"})
-    say("\nResults (the engine's own measure while writing):")
+    say("\nResults (the engine's own measure while writing; ms: the time of one token):")
     for label, speed in results:
         if label == BENCH_PROFILE:
             continue
-        say(f"  {label:36} " + (f"{speed:6.1f} tok/s" if speed else "     -") +
+        say(f"  {label:36} " + (f"{speed:6.1f} tok/s {1000 / speed:6.2f} ms" if speed else "     -") +
             ("" if label == "default" or not speed or same(label) else "   (its answer differs: not taken)"))
     if BENCH_TOGETHER in envs:
         say(f"  ({BENCH_TOGETHER}: " + ", ".join(faster) + ")")

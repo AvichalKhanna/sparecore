@@ -2933,11 +2933,11 @@ kernel void q36_attn_gqa_reduce(device const float *s [[buffer(0)]],
 }
 
 // Decode's attention in one pass (QWEN36_ATTN_ONE=1): scores, softmax and values together, the softmax kept running
-// (its maximum and sum updated every 32 positions). A threadgroup takes one KV head and Q36_DEC_PART positions, a SIMD
+// (its maximum and sum updated every 32 positions). A threadgroup takes one KV head and span positions, a SIMD
 // group each of its 8 query heads, a lane a position for the scores and hd / 32 columns for the values. With one
 // part the output is written here; else each part leaves its sums, maximum and total (hd + 2 floats a head) in
-// part[], and q36_attn_dec_merge adds them up. Grid (ceil(n / Q36_DEC_PART), kv), 256 threads; hd % 32 == 0, hd <= 256.
-#define Q36_DEC_PART 128
+// part[], and q36_attn_dec_merge adds them up. Grid (ceil(n / span), kv), 256 threads; hd % 32 == 0, hd <= 256;
+// span (a multiple of 32) chosen by the host so that a short context still has enough threadgroups.
 template <typename KV>
 kernel void q36_attn_dec(device const float *q [[buffer(0)]],
                          device const KV *kc [[buffer(1)]],
@@ -2945,18 +2945,19 @@ kernel void q36_attn_dec(device const float *q [[buffer(0)]],
                          device float *out [[buffer(3)]],
                          device float *part [[buffer(4)]],
                          constant q36_state_args &p [[buffer(5)]],
+                         constant uint &span [[buffer(6)]],
                          uint2 tg [[threadgroup_position_in_grid]],
                          uint2 ntg [[threadgroups_per_grid]],
                          ushort sg [[simdgroup_index_in_threadgroup]],
                          ushort lane [[thread_index_in_simdgroup]]) {
     threadgroup float4 qs4[8 * 64];
-    const uint kh = tg.y, t0 = tg.x * Q36_DEC_PART, n = p.pos + 1, h = kh * 8 + sg, D = p.hd / 32;
+    const uint kh = tg.y, t0 = tg.x * span, n = p.pos + 1, h = kh * 8 + sg, D = p.hd / 32;
     if (kh >= p.kv || t0 >= n) return;
     threadgroup float *qv = (threadgroup float *)qs4 + uint(sg) * p.hd;
     for (uint d = lane; d < p.hd; d += 32) qv[d] = q[ulong(h) * p.hd + d];
     simdgroup_barrier(mem_flags::mem_threadgroup);
     const float scale = 1.f / sqrt(float(p.hd));
-    const uint end = min(n, t0 + Q36_DEC_PART);
+    const uint end = min(n, t0 + span);
     float m = -1e30f, l = 0, acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
     for (uint b = t0; b < end; b += 32) {
         const uint t = b + lane;
@@ -2994,18 +2995,21 @@ kernel void q36_attn_dec(device const float *q [[buffer(0)]],
     }
 }
 template [[host_name("q36_attn_dec")]] kernel void q36_attn_dec<float>(device const float *, device const float *,
-        device const float *, device float *, device float *, constant q36_state_args &, uint2, uint2, ushort, ushort);
+        device const float *, device float *, device float *, constant q36_state_args &, constant uint &, uint2, uint2,
+        ushort, ushort);
 template [[host_name("q36_attn_dec_half")]] kernel void q36_attn_dec<half>(device const float *, device const half *,
-        device const half *, device float *, device float *, constant q36_state_args &, uint2, uint2, ushort, ushort);
+        device const half *, device float *, device float *, constant q36_state_args &, constant uint &, uint2, uint2,
+        ushort, ushort);
 
 // q36_attn_dec's parts added up: out[h][d] = sum_c acc_c[d] e^(m_c - M) / sum_c l_c e^(m_c - M), M the largest
 // maximum. A thread an output (qh * hd).
 kernel void q36_attn_dec_merge(device const float *part [[buffer(0)]],
                                device float *out [[buffer(1)]],
                                constant q36_state_args &p [[buffer(2)]],
+                               constant uint &span [[buffer(3)]],
                                uint i [[thread_position_in_grid]]) {
     if (i >= p.qh * p.hd) return;
-    const uint h = i / p.hd, d = i % p.hd, parts = (p.pos + Q36_DEC_PART) / Q36_DEC_PART;
+    const uint h = i / p.hd, d = i % p.hd, parts = (p.pos + span) / span;
     const ulong row = ulong(p.qh) * (p.hd + 2);
     device const float *pp = part + ulong(h) * (p.hd + 2);
     float mx = -1e30f;
@@ -3826,16 +3830,17 @@ inline float q36_iq4xs_dot(device const uchar *blk, uint ib, uint il, thread con
 // A lane's parts of KR rows of t's type (rb bytes a row) with x (nb blocks of 256): s[r] += part. Rows r < split are
 // rows first + r of the matrix at w, the others rows first + r - split of the matrix at w2, each at most last.
 // Q4_K, Q6_K and IQ4_XS as llama.cpp's kernels; every other type the decoders read a lane a step (32 weights)
-// through q36_gq_step, the step's x kept for the KR rows.
+// through q36_gq_step, the step's x kept for the KR rows. part of parts: this SIMD group's share of the blocks, when
+// parts SIMD groups split the rows' blocks between them (q36_dot_kqs); 0 of 1 for all of them.
 template <uint KR>
 inline void q36_kq_rows2(uint t, device const uchar *w, device const uchar *w2, ulong rb, uint first, uint last,
                          uint split, device const float *x, uint nb, ushort lane, thread float *s,
-                         threadgroup const float *kv, device const int *tab) {
+                         threadgroup const float *kv, device const int *tab, uint part = 0, uint parts = 1) {
     device const uchar *rows[KR];
     for (uint r = 0; r < KR; r++)
         rows[r] = r < split ? w + ulong(min(first + r, last)) * rb : w2 + ulong(min(first + r - split, last)) * rb;
     if (t != Q36_GQ_IQ4_XS && t != Q36_GQ_Q4_K && t != Q36_GQ_Q6_K) {
-        for (uint q = lane; q < nb * 8; q += 32) {
+        for (uint q = lane + 32 * part; q < nb * 8; q += 32 * parts) {
             float4 xv[8];
             for (uint k = 0; k < 8; k++) xv[k] = q36_load4(x + 32 * q + 4 * k);
             for (uint r = 0; r < KR; r++) {
@@ -3847,7 +3852,7 @@ inline void q36_kq_rows2(uint t, device const uchar *w, device const uchar *w2, 
         }
     } else if (t == Q36_GQ_IQ4_XS) {
         uint ix = lane / 16, it = lane % 16, ib = it / 2, il = it % 2;
-        for (uint bl = ix; bl < nb; bl += 2) {
+        for (uint bl = ix + 2 * part; bl < nb; bl += 2 * parts) {
             device const float *y4 = x + 256 * bl + 32 * ib + 8 * il;
             float yl[16];
             for (uint i = 0; i < 8; i++) {
@@ -3858,7 +3863,7 @@ inline void q36_kq_rows2(uint t, device const uchar *w, device const uchar *w2, 
         }
     } else if (t == Q36_GQ_Q4_K) {
         uint ix = lane / 8, it = lane % 8, iq = it / 4, ir = it % 4;
-        for (uint ib = ix; ib < nb; ib += 4) {
+        for (uint ib = ix + 4 * part; ib < nb; ib += 4 * parts) {
             device const float *y4 = x + 256 * ib + 64 * iq + 8 * ir;
             float yl[16], yh[16];
             float4 sumy = 0;
@@ -3876,7 +3881,7 @@ inline void q36_kq_rows2(uint t, device const uchar *w, device const uchar *w2, 
         }
     } else {
         uint ix = lane % 2, tid = lane / 2, ip = tid / 8, l0 = 4 * (tid % 8);
-        for (uint ib = ix; ib < nb; ib += 2) {
+        for (uint ib = ix + 2 * part; ib < nb; ib += 2 * parts) {
             device const float *y = x + 256 * ib + 128 * ip + l0;
             float yv[16];
             for (uint l = 0; l < 4; l++) {
@@ -3893,8 +3898,9 @@ inline void q36_kq_rows2(uint t, device const uchar *w, device const uchar *w2, 
 // rows first .. first + KR - 1 (each at most last) of the matrix at w (rb bytes a row)
 template <uint KR>
 inline void q36_kq_rows(uint t, device const uchar *w, ulong rb, uint first, uint last, device const float *x, uint nb,
-                        ushort lane, thread float *s, threadgroup const float *kv, device const int *tab) {
-    q36_kq_rows2<KR>(t, w, w, rb, first, last, KR, x, nb, lane, s, kv, tab);
+                        ushort lane, thread float *s, threadgroup const float *kv, device const int *tab, uint part = 0,
+                        uint parts = 1) {
+    q36_kq_rows2<KR>(t, w, w, rb, first, last, KR, x, nb, lane, s, kv, tab, part, parts);
 }
 
 // the IQ4 values in threadgroup memory, before any SIMD group returns (64 threads a threadgroup)
@@ -3922,6 +3928,41 @@ kernel void q36_dot_kq(device const uchar *w [[buffer(0)]],
         float sum = simd_sum(s[r]);
         if (lane == 0 && o0 + r < p.out) y[o0 + r] = p.scale != 1.f ? sum * p.scale : sum;
     }
+}
+
+// q36_dot_kq with a row's blocks split between the threadgroup's SIMD groups (QWEN36_KQ_SPLIT=n: n SIMD groups):
+// Q36_KR outputs a threadgroup, n times the lanes reading them. For the attention's small matrices (512 to 4096
+// outputs), where one SIMD group to 4 rows leaves too few reads in flight to use the memory's speed. The groups' sums
+// added in threadgroup memory, in their order.
+inline void q36_kqs_out(thread float *s, threadgroup float *sums, device float *y, uint o0, uint out, float scale,
+                        ushort lane, ushort sgi, ushort nsg) {
+    for (uint r = 0; r < Q36_KR; r++) {
+        float sum = simd_sum(s[r]);
+        if (lane == 0) sums[sgi * Q36_KR + r] = sum;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sgi == 0 && lane < Q36_KR && o0 + lane < out) {
+        float sum = 0;
+        for (uint g = 0; g < nsg; g++) sum += sums[g * Q36_KR + lane];
+        y[o0 + lane] = scale != 1.f ? sum * scale : sum;
+    }
+}
+
+kernel void q36_dot_kqs(device const uchar *w [[buffer(0)]],
+                        device const int *tab [[buffer(1)]],
+                        device const float *x [[buffer(2)]],
+                        device float *y [[buffer(3)]],
+                        constant q36_gq_args &p [[buffer(4)]],
+                        uint tg [[threadgroup_position_in_grid]],
+                        ushort lane [[thread_index_in_simdgroup]],
+                        ushort sgi [[simdgroup_index_in_threadgroup]], ushort nsg [[simdgroups_per_threadgroup]],
+                        ushort tid [[thread_index_in_threadgroup]]) {
+    Q36_KQ_TABLE;
+    threadgroup float sums[8 * Q36_KR];
+    const uint o0 = tg * Q36_KR;   // the grid has ceil(out / Q36_KR) threadgroups: o0 < out
+    float s[Q36_KR] = {0, 0, 0, 0};
+    q36_kq_rows<Q36_KR>(p.type, w, p.row_bytes, o0, p.out - 1, x, p.in / 256, lane, s, kv, tab, sgi, nsg);
+    q36_kqs_out(s, sums, y, o0, p.out, p.scale, lane, sgi, nsg);
 }
 
 // q36_expert_gate_up_gq_ids and q36_expert_down_gq_ids with Q36_KR rows a SIMD group (Q4_K and Q6_K experts).
@@ -4015,6 +4056,37 @@ kernel void q36_dot_kq3(device const uchar *w0 [[buffer(0)]], device const uchar
         float sum = simd_sum(s[r]);
         if (lane == 0 && o0 + r < out) y[o0 + r] = scale != 1.f ? sum * scale : sum;
     }
+}
+
+// q36_dot_kq3 with QWEN36_KQ_SPLIT: a threadgroup a group of Q36_KR outputs, its SIMD groups splitting the blocks
+// (q36_dot_kqs). The grid has groups[0] + groups[1] + groups[2] threadgroups.
+kernel void q36_dot_kq3s(device const uchar *w0 [[buffer(0)]], device const uchar *w1 [[buffer(1)]],
+                         device const uchar *w2 [[buffer(2)]], device const int *tab [[buffer(3)]],
+                         device const float *x [[buffer(4)]], device float *y0 [[buffer(5)]],
+                         device float *y1 [[buffer(6)]], device float *y2 [[buffer(7)]],
+                         constant q36_kq3_args &p [[buffer(8)]],
+                         uint tg [[threadgroup_position_in_grid]],
+                         ushort lane [[thread_index_in_simdgroup]],
+                         ushort sgi [[simdgroup_index_in_threadgroup]], ushort nsg [[simdgroups_per_threadgroup]],
+                         ushort tid [[thread_index_in_threadgroup]]) {
+    Q36_KQ_TABLE;
+    threadgroup float sums[8 * Q36_KR];
+    uint g = tg, m = 0;
+    if (g >= p.groups[0]) {
+        g -= p.groups[0];
+        m = 1;
+        if (g >= p.groups[1]) {
+            g -= p.groups[1];
+            m = 2;
+        }
+    }
+    // every SIMD group of a threadgroup has the same m and g: the barrier in q36_kqs_out is reached by all of them
+    device const uchar *w = m == 0 ? w0 : m == 1 ? w1 : w2;
+    device float *y = m == 0 ? y0 : m == 1 ? y1 : y2;
+    const uint o0 = g * Q36_KR;
+    float s[Q36_KR] = {0, 0, 0, 0};
+    q36_kq_rows<Q36_KR>(p.type[m], w, p.rb[m], o0, p.out[m] - 1, x, p.in / 256, lane, s, kv, tab, sgi, nsg);
+    q36_kqs_out(s, sums, y, o0, p.out[m], p.scale[m], lane, sgi, nsg);
 }
 
 // q36_expert_gate_up_kq with gate and up read together (QWEN36_GU_PAIR=1): a SIMD group takes outputs i0 and i0 + 1,

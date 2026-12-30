@@ -125,6 +125,9 @@ test-metal-kernels: $(OBJ)/test_qwen36_kernels
 	QWEN36_IDS_ROWS=4 QWEN36_DENSE_ROWS=4 $(OBJ)/test_qwen36_kernels
 	QWEN36_IDS_TABLES=1 $(OBJ)/test_qwen36_kernels
 	QWEN36_KQ=all $(OBJ)/test_qwen36_kernels
+	QWEN36_KQ_SPLIT=2 $(OBJ)/test_qwen36_kernels
+	QWEN36_KQ_SPLIT=4 QWEN36_KQ=all $(OBJ)/test_qwen36_kernels
+	QWEN36_KQ_SPLIT=8 $(OBJ)/test_qwen36_kernels
 	QWEN36_SG=4 $(OBJ)/test_qwen36_kernels
 	QWEN36_KR=8 $(OBJ)/test_qwen36_kernels
 	QWEN36_KQ=0 $(OBJ)/test_qwen36_kernels
