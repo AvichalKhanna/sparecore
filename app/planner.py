@@ -23,6 +23,7 @@ ENGINE_GB = 0.62          # what the engine holds beyond its cache once the dens
 LOAD_GB = 0.2             # what its own count of the dense part has on top of the file's bytes
 RESERVE_GB = 1.0          # left free for the system and other programs, at least
 RESERVE_SHARE = 0.08      # of all RAM, on bigger PCs
+METAL_ROOM_GB = 0.25      # a Mac reading the whole model in place: left free beyond the model and the engine
 TIGHT_GB = 0.45           # below this Windows starts paging the cache out (measured)
 VRAM_KEPT_GIB = 1.5       # of the free VRAM: the conversation, staging buffers and the display
 COMMIT_SPARE_GB = 0.9     # beyond the cache and the GPU's part: the conversation, the CUDA context, and some room
@@ -152,8 +153,11 @@ def make_plan(facts, snap, use_gpu=True, backends=("cuda",), igpu=False):
         slots = min(facts["experts"], int(cache / (facts["layers"] * slot) + 1e-6))
         # The Mac's GPU reads the experts in place from the model file when all of it fits in memory: nothing is copied,
         # and the file's pages count as free already (macOS counts cached files as free), so it needs the model, the
-        # engine and 1 GB of room, not the cache's margin on top. Then it waits for the GPU once a word, not each layer.
-        resident = metal and dense + embed + facts["expert_bytes"] / GB + ENGINE_GB + RESERVE_GB <= free
+        # engine and a little room, not the cache's 1 GB or more on top. The pages are the file's, unchanged: short of
+        # memory, macOS drops some and reads them again, where the cache's copies would be compressed or swapped. So
+        # in place is the lighter of the two whenever the model fits, and it waits for the GPU once a word, not each
+        # layer. (30 December 2026: a 24 GB Mac, 17.4 GB free, a 16.4 GB model kept 1.5 GB on the SSD with 1 GB.)
+        resident = metal and dense + embed + facts["expert_bytes"] / GB + ENGINE_GB + METAL_ROOM_GB <= free
         if resident:
             cache = facts["expert_bytes"] / GB
             env["QWEN36_RESIDENT"] = "1"
