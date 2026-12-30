@@ -725,8 +725,17 @@ static int q36_kr(void) {
 
 /* every type the decoders read (q36_gq_step): Q8_0, Q2_K .. Q6_K, IQ2_XXS, IQ2_XS, IQ3_XXS, IQ4_NL, IQ3_S, IQ2_S,
  * IQ4_XS; Q4_K, Q6_K and IQ4_XS have llama.cpp's own lane layouts */
+/* The types the 4-row kernels read: Q4_K, Q6_K and IQ4_XS in llama.cpp's layouts. QWEN36_KQ=all: every type, the
+ * others through the general decoder (q36_gq_step), which was slower on a 2-bit model than the older kernels
+ * (Qwen3.6-35B-A3B UD-Q2_K_XL, M5 Pro, 30 December 2026: 37.6 tok/s against 52.6). */
 static int q36_kq_type(int t) {
-    return t == 8 || (t >= 10 && t <= 14) || (t >= 16 && t <= 18) || (t >= 20 && t <= 23);
+    static int all = -1;
+    if (all < 0) {
+        const char *v = getenv("QWEN36_KQ");
+        all = v && !strcmp(v, "all");
+    }
+    return t == 12 || t == 14 || t == 23 ||
+           (all && (t == 8 || (t >= 10 && t <= 13) || (t >= 16 && t <= 18) || (t >= 20 && t <= 22)));
 }
 
 static void q36_groups_kq(id<MTLComputeCommandEncoder> e, uint64_t outputs, uint64_t y, int kr) {

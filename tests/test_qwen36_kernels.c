@@ -1930,7 +1930,15 @@ static void test_gq3(int t0, int t1, int t2, int in, int o0, int o1, int o2, int
     }
     int one = q36_dot_gq3(y, x, w, type, scale, in, out, n);
     sync_or_die();
-    for (int m = 0; m < n; m++) {
+    /* by default only Q4_K, Q6_K and IQ4_XS take the 4-row kernels; QWEN36_KQ=all (a run of its own) every type */
+    const char *kq = getenv("QWEN36_KQ");
+    int every = kq && !strcmp(kq, "all"), tuned = 1, checked = n;
+    for (int m = 0; m < n; m++) tuned = tuned && (type[m] == 12 || type[m] == 14 || type[m] == 23);
+    if (!one && !every && !tuned) {
+        printf("%d matrices at once: refused for these types by default (QWEN36_KQ=all runs them)\n", n);
+        checked = 0;
+    }
+    for (int m = 0; m < checked; m++) {
         char name[96];
         snprintf(name, sizeof name, "%d matrices at once: %s %d->%d", n, gq_type_name(type[m]), in, out[m]);
         if (!ok || !one) { printf("%-34s FAIL  refused\n", name); g_failures++; continue; }

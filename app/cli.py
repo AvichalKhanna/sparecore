@@ -657,6 +657,7 @@ BENCH = (("default", {}),
          ("gate and up together", {"QWEN36_GU_PAIR": "1"}),
          ("one wait a token", {"QWEN36_TAIL": "1"}),
          ("8 rows a group", {"QWEN36_KR": "8"}),
+         ("4-row kernels for every type", {"QWEN36_KQ": "all"}),
          ("the earlier kernels", {"QWEN36_KQ": "0", "QWEN36_ROUTER4": "0", "QWEN36_ATTN_FUSE": "0", "QWEN36_FUSE": "0"}))
 BENCH_TOGETHER = "the faster ones together"   # the choices that beat the default, in one run
 BENCH_PROFILE = "each kernel timed (slow)"     # last, with the setting the bench keeps
