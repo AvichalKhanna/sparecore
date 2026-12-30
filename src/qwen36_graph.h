@@ -942,11 +942,13 @@ static int qg_fuse(void) {
     return on;
 }
 
+/* q36_attn_prep in decode (heads of 128 rotated whole, else the separate steps); QWEN36_ATTN_FUSE=0 turns it off.
+ * With the 4-expert router: 87.5 tok/s against 79.8 (M5 Pro, Qwen3-30B-A3B IQ4_XS, 30 December 2026). */
 static int qg_attn_fuse(void) {
     static int on = -1;
     if (on < 0) {
         const char *v = getenv("QWEN36_ATTN_FUSE");
-        on = v && !strcmp(v, "1") && !q36_gpu_is_exact();
+        on = !(v && !strcmp(v, "0")) && !q36_gpu_is_exact();
     }
     return on;
 }
@@ -1458,7 +1460,7 @@ static int qg_trunk(Model *m, Qwen36Graph *g, QgTrunk *t, int il, int rows, int 
         else
             ok = ok && qg_mm(t->p0, t->normal, &L->q, rows) && qg_mm(t->p1, t->normal, &L->k, rows) &&
                  qg_mm(t->p2, t->normal, &L->v, rows);
-        /* QWEN36_ATTN_FUSE=1: the split, the heads' norms, the rotation and the cache's write in one dispatch */
+        /* the split, the heads' norms, the rotation and the cache's write in one dispatch (qg_attn_fuse) */
         int prepped = ok && !cpu && qg_attn_fuse() &&
                       q36_attn_prep(t->query, t->gate, t->key, L->kc, L->vc, t->p0, t->p1, t->p2, L->qn, L->kn,
                                     c->rotary_dim ? t->rot : NULL, c->eps, &s);

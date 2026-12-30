@@ -28,7 +28,7 @@ irm https://raw.githubusercontent.com/AvichalKhanna/sparecore/main/install.ps1 |
 **Mac with Apple Silicon, or Linux (new, experimental):** open a terminal and paste this. It builds SpareCore on your computer, which takes a minute or two:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/AvichalKhanna/sparecore/ports/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/AvichalKhanna/sparecore/main/install.sh | sh
 ```
 
 Then open a new terminal and start chatting:
@@ -45,7 +45,7 @@ It asks before it downloads the model (12.6 GB). To try something small first, u
 - **Mac** with Apple Silicon (M1 or newer), Apple's command line tools and [Homebrew](https://brew.sh)
 - **Linux** on a 64-bit PC, with GCC, make, git and Python 3.10 or newer. It uses your graphics card through Vulkan (Intel, AMD, NVIDIA) or CUDA when their tools are installed, and tells you what to add.
 
-On Mac and Linux, SpareCore passes all our tests on small models, but Metal has not run on a real Mac yet, and we have not measured its speed there. [Tell us what you get](https://github.com/AvichalKhanna/sparecore/issues).
+On a Mac, we measured it on one MacBook Pro with an M5 Pro and 24 GB: Qwen3-30B-A3B at IQ4_XS writes 87.5 tokens a second, on battery, with every expert in memory (`sparecore bench`, the speed while writing; the time to read the question is not counted). `sparecore bench` also finds the fastest settings for your Mac and keeps them. Other Macs, Linux speeds and Intel graphics cards are not measured yet. [Tell us what you get](https://github.com/AvichalKhanna/sparecore/issues).
 
 Prefer a file? [Download the zip](https://github.com/AvichalKhanna/sparecore/releases/latest) and run `sparecore.cmd` in it. The programs are not signed yet, so Windows may warn you.
 
@@ -142,7 +142,7 @@ Experimental means it should run, but we have not checked its answers and speed.
 
 - Faster reading of long prompts (about 75 tokens a second today)
 - A better KV cache, kept between sessions
-- Tests on real Macs and Intel graphics cards, and speeds measured on them
+- Speeds measured on more Macs, on Linux and on Intel graphics cards
 - Intel and AMD graphics cards on Windows, through Vulkan, in the next release
 
 ## Questions

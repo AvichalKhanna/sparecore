@@ -2,7 +2,7 @@
 # Installs SpareCore engine for this user on macOS (Apple Silicon) or Linux. It builds the engine here, from the source,
 # for this computer: no sudo, nothing outside its own folder, the sparecore command and one PATH line.
 #
-#   curl -fsSL https://raw.githubusercontent.com/AvichalKhanna/sparecore/ports/install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/AvichalKhanna/sparecore/main/install.sh | sh
 #
 # Set before running, all optional:
 #   SPARECORE_DIR     the folder to install into (default ~/.sparecore)
@@ -16,7 +16,7 @@
 main() {
     set -eu
     repo=${SPARECORE_REPO:-https://github.com/AvichalKhanna/sparecore.git}
-    branch=${SPARECORE_BRANCH:-ports}
+    branch=${SPARECORE_BRANCH:-main}
     dir=${SPARECORE_DIR:-$HOME/.sparecore}
     bin=${SPARECORE_BIN:-$HOME/.local/bin}
     dir=${dir%/}
@@ -189,9 +189,8 @@ Then run this installer again."
     echo "  sparecore chat qwen3.6         (12.6 GB; it asks before it downloads)"
     if [ "$os" = Darwin ]; then
         echo
-        echo "Metal is new and not yet tested on a real Mac. To check it on this one (a few minutes), run:"
-        echo "  make -C '$dir' test-metal-kernels test-metal-graph check"
-        echo "and tell us what you get: https://github.com/AvichalKhanna/sparecore/issues"
+        echo "To find the fastest settings for this Mac once a model is downloaded (a few minutes): sparecore bench"
+        echo "It keeps them for sparecore chat and run. Tell us what you get: https://github.com/AvichalKhanna/sparecore/issues"
     fi
     echo
     echo "To uninstall: rm -rf '$dir' '$bin/sparecore'   (models stay in ~/.local/share/SpareCore Engine)"

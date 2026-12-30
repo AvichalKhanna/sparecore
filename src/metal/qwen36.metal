@@ -3646,13 +3646,25 @@ inline float q36_iq4xs_dot(device const uchar *blk, uint ib, uint il, thread con
 }
 
 // A lane's parts of rows first .. first + KR - 1 (each at most last) of the matrix at w (rb bytes a row) with x
-// (nb blocks of 256): s[r] += part. t is Q4_K, Q6_K or IQ4_XS.
+// (nb blocks of 256): s[r] += part. Q4_K, Q6_K and IQ4_XS as llama.cpp's kernels; every other type the decoders
+// read a lane a step (32 weights) through q36_gq_step, the step's x kept for the KR rows.
 template <uint KR>
 inline void q36_kq_rows(uint t, device const uchar *w, ulong rb, uint first, uint last, device const float *x, uint nb,
-                        ushort lane, thread float *s, threadgroup const float *kv) {
+                        ushort lane, thread float *s, threadgroup const float *kv, device const int *tab) {
     device const uchar *rows[KR];
     for (uint r = 0; r < KR; r++) rows[r] = w + ulong(min(first + r, last)) * rb;
-    if (t == Q36_GQ_IQ4_XS) {
+    if (t != Q36_GQ_IQ4_XS && t != Q36_GQ_Q4_K && t != Q36_GQ_Q6_K) {
+        for (uint q = lane; q < nb * 8; q += 32) {
+            float4 xv[8];
+            for (uint k = 0; k < 8; k++) xv[k] = q36_load4(x + 32 * q + 4 * k);
+            for (uint r = 0; r < KR; r++) {
+                float4 wv[8], acc = 0;
+                q36_gq_step(t, rows[r], q, tab, wv);
+                for (uint k = 0; k < 8; k++) acc = fma(wv[k], xv[k], acc);
+                s[r] += (acc.x + acc.y) + (acc.z + acc.w);
+            }
+        }
+    } else if (t == Q36_GQ_IQ4_XS) {
         uint ix = lane / 16, it = lane % 16, ib = it / 2, il = it % 2;
         for (uint bl = ix; bl < nb; bl += 2) {
             device const float *y4 = x + 256 * bl + 32 * ib + 8 * il;
@@ -3717,7 +3729,7 @@ kernel void q36_dot_kq(device const uchar *w [[buffer(0)]],
     uint o0 = (tg * nsg + sgi) * Q36_KR;
     if (o0 >= p.out) return;
     float s[Q36_KR] = {0, 0, 0, 0};
-    q36_kq_rows<Q36_KR>(p.type, w, p.row_bytes, o0, p.out - 1, x, p.in / 256, lane, s, kv);
+    q36_kq_rows<Q36_KR>(p.type, w, p.row_bytes, o0, p.out - 1, x, p.in / 256, lane, s, kv, tab);
     for (uint r = 0; r < Q36_KR; r++) {
         float sum = simd_sum(s[r]);
         if (lane == 0 && o0 + r < p.out) y[o0 + r] = p.scale != 1.f ? sum * p.scale : sum;
@@ -3746,8 +3758,8 @@ kernel void q36_expert_gate_up_kq(device const float *x [[buffer(0)]], device co
     device const uchar *w = base + ulong(e) * r.stride;
     device const float *row = x + ulong(choice / p.K) * p.H;
     float g[Q36_KR] = {0, 0, 0, 0}, u[Q36_KR] = {0, 0, 0, 0};
-    q36_kq_rows<Q36_KR>(p.tg, w, p.rbg, i0, p.I - 1, row, p.H / 256, lane, g, kv);
-    q36_kq_rows<Q36_KR>(p.tu, w + p.up, p.rbu, i0, p.I - 1, row, p.H / 256, lane, u, kv);
+    q36_kq_rows<Q36_KR>(p.tg, w, p.rbg, i0, p.I - 1, row, p.H / 256, lane, g, kv, tab);
+    q36_kq_rows<Q36_KR>(p.tu, w + p.up, p.rbu, i0, p.I - 1, row, p.H / 256, lane, u, kv, tab);
     for (uint k = 0; k < Q36_KR; k++) {
         float gs = simd_sum(g[k]) * p.sg[0], us = simd_sum(u[k]) * p.su[0];
         if (lane == 0 && i0 + k < p.I) out[i0 + k] = gs / (1.f + exp(-gs)) * us;
@@ -3774,7 +3786,7 @@ kernel void q36_expert_down_kq(device const float *h [[buffer(0)]], device const
     }
     float s[Q36_KR] = {0, 0, 0, 0};
     q36_kq_rows<Q36_KR>(p.td, base + ulong(e) * r.stride + p.down, p.rbd, o0, p.H - 1, h + ulong(choice) * p.I, p.I / 256,
-                lane, s, kv);
+                lane, s, kv, tab);
     for (uint k = 0; k < Q36_KR; k++) {
         float v = simd_sum(s[k]);
         if (lane == 0 && o0 + k < p.H) out[o0 + k] = v * p.sd[0];
@@ -3796,7 +3808,7 @@ kernel void q36_dot_kq8(device const uchar *w [[buffer(0)]],
     uint o0 = (tg * nsg + sgi) * 8u;
     if (o0 >= p.out) return;
     float s[8u] = {0, 0, 0, 0, 0, 0, 0, 0};
-    q36_kq_rows<8>(p.type, w, p.row_bytes, o0, p.out - 1, x, p.in / 256, lane, s, kv);
+    q36_kq_rows<8>(p.type, w, p.row_bytes, o0, p.out - 1, x, p.in / 256, lane, s, kv, tab);
     for (uint r = 0; r < 8u; r++) {
         float sum = simd_sum(s[r]);
         if (lane == 0 && o0 + r < p.out) y[o0 + r] = p.scale != 1.f ? sum * p.scale : sum;
@@ -3825,8 +3837,8 @@ kernel void q36_expert_gate_up_kq8(device const float *x [[buffer(0)]], device c
     device const uchar *w = base + ulong(e) * r.stride;
     device const float *row = x + ulong(choice / p.K) * p.H;
     float g[8u] = {0, 0, 0, 0, 0, 0, 0, 0}, u[8u] = {0, 0, 0, 0, 0, 0, 0, 0};
-    q36_kq_rows<8>(p.tg, w, p.rbg, i0, p.I - 1, row, p.H / 256, lane, g, kv);
-    q36_kq_rows<8>(p.tu, w + p.up, p.rbu, i0, p.I - 1, row, p.H / 256, lane, u, kv);
+    q36_kq_rows<8>(p.tg, w, p.rbg, i0, p.I - 1, row, p.H / 256, lane, g, kv, tab);
+    q36_kq_rows<8>(p.tu, w + p.up, p.rbu, i0, p.I - 1, row, p.H / 256, lane, u, kv, tab);
     for (uint k = 0; k < 8u; k++) {
         float gs = simd_sum(g[k]) * p.sg[0], us = simd_sum(u[k]) * p.su[0];
         if (lane == 0 && i0 + k < p.I) out[i0 + k] = gs / (1.f + exp(-gs)) * us;
@@ -3853,7 +3865,7 @@ kernel void q36_expert_down_kq8(device const float *h [[buffer(0)]], device cons
     }
     float s[8u] = {0, 0, 0, 0, 0, 0, 0, 0};
     q36_kq_rows<8>(p.td, base + ulong(e) * r.stride + p.down, p.rbd, o0, p.H - 1, h + ulong(choice) * p.I, p.I / 256,
-                lane, s, kv);
+                lane, s, kv, tab);
     for (uint k = 0; k < 8u; k++) {
         float v = simd_sum(s[k]);
         if (lane == 0 && o0 + k < p.H) out[o0 + k] = v * p.sd[0];

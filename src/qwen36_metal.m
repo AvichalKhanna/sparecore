@@ -699,7 +699,11 @@ static int q36_kr(void) {
     return kr;
 }
 
-static int q36_kq_type(int t) { return t == 12 || t == 14 || t == 23; }   /* GGML Q4_K, Q6_K, IQ4_XS */
+/* every type the decoders read (q36_gq_step): Q8_0, Q2_K .. Q6_K, IQ2_XXS, IQ2_XS, IQ3_XXS, IQ4_NL, IQ3_S, IQ2_S,
+ * IQ4_XS; Q4_K, Q6_K and IQ4_XS have llama.cpp's own lane layouts */
+static int q36_kq_type(int t) {
+    return t == 8 || (t >= 10 && t <= 14) || (t >= 16 && t <= 18) || (t >= 20 && t <= 23);
+}
 
 static void q36_groups_kq(id<MTLComputeCommandEncoder> e, uint64_t outputs, uint64_t y, int kr) {
     uint64_t groups = (outputs + kr - 1) / kr;   /* kr rows a SIMD group, two a threadgroup */
@@ -1676,10 +1680,10 @@ int q36_dot_f32(q36_tensor *y, q36_tensor *x, q36_tensor *w, int rows, int in, i
         w->offset % 4 || !q36_fits(x, (uint64_t)rows * in * F4) || !q36_fits(y, (uint64_t)rows * out * F4)) return 0;
     @autoreleasepool {
         q36_gq_args a = {(uint32_t)rows, (uint32_t)in, (uint32_t)out, 0, 0, 1.f, 0};
-        static int four = -1;   /* QWEN36_ROUTER4=1: q36_dot_f32_r4 for one row */
+        static int four = -1;   /* q36_dot_f32_r4 for one row; QWEN36_ROUTER4=0 turns it off */
         if (four < 0) {
             const char *v = getenv("QWEN36_ROUTER4");
-            four = v && !strcmp(v, "1");
+            four = !(v && !strcmp(v, "0"));
         }
         int r4 = four && !g_exact && rows == 1 && in % 4 == 0 && (w->offset | x->offset) % 16 == 0 &&
                  g_pipe[K_DOT_F32_R4].maxTotalThreadsPerThreadgroup >= 64;

@@ -649,11 +649,8 @@ def cleanup(args):
 
 
 BENCH = (("default", {}),
-         ("router 4 rows", {"QWEN36_ROUTER4": "1"}),
-         ("attention steps merged", {"QWEN36_ATTN_FUSE": "1"}),
-         ("router + attention", {"QWEN36_ROUTER4": "1", "QWEN36_ATTN_FUSE": "1"}),
+         ("the earlier kernels", {"QWEN36_KQ": "0", "QWEN36_ROUTER4": "0", "QWEN36_ATTN_FUSE": "0", "QWEN36_FUSE": "0"}),
          ("8 rows a group", {"QWEN36_KR": "8"}),
-         ("router + attention + 8 rows", {"QWEN36_ROUTER4": "1", "QWEN36_ATTN_FUSE": "1", "QWEN36_KR": "8"}),
          ("each kernel timed (slow)", {"QWEN36_PROFILE": "1"}))
 BENCH_PROMPT = "Write a long, detailed story about a lighthouse keeper and a storm. At least 600 words."
 
@@ -810,6 +807,12 @@ def install_kind():
     return None
 
 
+def source_branch():
+    """The branch this install updates from; installs from the ports branch, where Mac and Linux began, move to main."""
+    branch = (ROOT / SOURCE_MARK).read_text(encoding="utf-8").strip() or "main"
+    return "main" if branch == "ports" else branch
+
+
 def version_key(text):
     numbers = re.findall(r"\d+", text or "")
     return tuple(int(n) for n in numbers[:3]) if numbers else None
@@ -822,7 +825,7 @@ def newest_version(timeout=5):
     if kind == "windows":
         url, key = f"https://api.github.com/repos/{REPO}/releases/latest", "tag_name"
     elif kind == "source":
-        branch = (ROOT / SOURCE_MARK).read_text(encoding="utf-8").strip() or "main"
+        branch = source_branch()
         url, key = f"https://raw.githubusercontent.com/{REPO}/{branch}/VERSION", None
     else:
         return None
@@ -869,7 +872,7 @@ def update(args):
                          creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0))
         say("The update continues in a new window.")
         return
-    branch = (ROOT / SOURCE_MARK).read_text(encoding="utf-8").strip() or "main"
+    branch = source_branch()
     env = {**os.environ, "SPARECORE_DIR": str(ROOT), "SPARECORE_BRANCH": branch}
     url = f"https://raw.githubusercontent.com/{REPO}/{branch}/install.sh"
     code = subprocess.call(["sh", "-c", f"curl -fsSL '{url}' | sh"], env=env)
