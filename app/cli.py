@@ -808,9 +808,9 @@ def install_kind():
 
 
 def source_branch():
-    """The branch this install updates from; installs from the ports branch, where Mac and Linux began, move to main."""
-    branch = (ROOT / SOURCE_MARK).read_text(encoding="utf-8").strip() or "main"
-    return "main" if branch == "ports" else branch
+    """The branch this install updates from: the one it was built from. (Moving ports installs to main waits until main
+    has the Mac and Linux installer: before that, an update from main found no install.sh.)"""
+    return (ROOT / SOURCE_MARK).read_text(encoding="utf-8").strip() or "main"
 
 
 def version_key(text):
@@ -874,8 +874,17 @@ def update(args):
         return
     branch = source_branch()
     env = {**os.environ, "SPARECORE_DIR": str(ROOT), "SPARECORE_BRANCH": branch}
-    url = f"https://raw.githubusercontent.com/{REPO}/{branch}/install.sh"
-    code = subprocess.call(["sh", "-c", f"curl -fsSL '{url}' | sh"], env=env)
+    # The source through git from github.com, and the installer from it: some networks block raw.githubusercontent.com
+    # (seen 30 December 2026: `curl -fsSL ... | sh` then ran an empty script and said nothing)
+    import tempfile
+    with tempfile.TemporaryDirectory(prefix="sparecore-update-") as temp:
+        source = os.path.join(temp, "source")
+        say(f"Downloading the newest source ({branch}) from github.com")
+        if subprocess.call(["git", "clone", "-q", "--depth", "1", "--branch", branch,
+                            f"https://github.com/{REPO}.git", source]):
+            raise Stop("The source could not be downloaded from github.com (the lines above say why). Check the "
+                       "internet connection; the version you had still works.")
+        code = subprocess.call(["sh", os.path.join(source, "install.sh")], env={**env, "SPARECORE_REPO": source})
     if code:
         raise Stop("The update did not finish; the version you had still works.")
 
