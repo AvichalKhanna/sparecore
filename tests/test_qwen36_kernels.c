@@ -1930,15 +1930,9 @@ static void test_gq3(int t0, int t1, int t2, int in, int o0, int o1, int o2, int
     }
     int one = q36_dot_gq3(y, x, w, type, scale, in, out, n);
     sync_or_die();
-    /* by default only Q4_K, Q6_K and IQ4_XS take the 4-row kernels; QWEN36_KQ=all (a run of its own) every type */
-    const char *kq = getenv("QWEN36_KQ");
-    int every = kq && !strcmp(kq, "all"), tuned = 1, checked = n;
-    for (int m = 0; m < n; m++) tuned = tuned && (type[m] == 12 || type[m] == 14 || type[m] == 23);
-    if (!one && !every && !tuned) {
-        printf("%d matrices at once: refused for these types by default (QWEN36_KQ=all runs them)\n", n);
-        checked = 0;
-    }
-    for (int m = 0; m < checked; m++) {
+    /* every case here is taken: a type without the 4-row kernels (by default all but Q4_K, Q6_K and IQ4_XS) on
+     * q36_dot_gq_row32's sums in the same dispatch (q36_dot_gq3_mix) */
+    for (int m = 0; m < n; m++) {
         char name[96];
         snprintf(name, sizeof name, "%d matrices at once: %s %d->%d", n, gq_type_name(type[m]), in, out[m]);
         if (!ok || !one) { printf("%-34s FAIL  refused\n", name); g_failures++; continue; }
@@ -2384,6 +2378,9 @@ int main(void) {
     test_gq3(GQ_Q4_K, GQ_Q4_K, GQ_Q6_K, 2048, 4096, 512, 512, 3);    /* attention's q, k and v */
     test_gq3(GQ_IQ4_XS, GQ_Q8_0, GQ_Q5_K, 2048, 4096, 37, 512, 3);   /* the general path, a short matrix */
     test_gq3(GQ_Q8_0, GQ_IQ2_XXS, 0, 2048, 8192, 4096, 0, 2);       /* DeltaNet's qkv and z */
+    test_gq3(GQ_Q8_0, GQ_Q8_0, GQ_Q8_0, 2048, 4096, 512, 512, 3);   /* q, k and v kept in Q8_0: none on the 4-row kernels */
+    test_gq3(GQ_Q5_K, GQ_Q5_K, GQ_Q5_K, 2048, 4096, 512, 512, 3);   /* ... in Q5_K */
+    test_gq3(GQ_Q4_K, GQ_Q8_0, GQ_Q8_0, 2048, 4096, 512, 512, 3);   /* q on the 4-row kernel, k and v on row32's */
     test_gq_refusals();
     test_gq_experts(2048, 512, 8, 40, 1, GQ_Q4_K, GQ_Q4_K, GQ_Q5_K, 0);    /* the 35B's layers, decode */
     test_gq_experts(2048, 512, 8, 40, 9, GQ_Q4_K, GQ_Q4_K, GQ_Q6_K, 1);    /* its last layers, ".scale" factors */

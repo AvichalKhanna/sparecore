@@ -69,7 +69,7 @@ enum {
     K_EXPERT_GATE_UP_GQ_IDST, K_EXPERT_DOWN_GQ_IDST, K_ADD_RMSNORM_WIDE, K_SHARED_GATE_SCALE, K_ROUTER_PICK,
     K_DOT_KQ, K_EXPERT_GATE_UP_KQ, K_EXPERT_DOWN_KQ, K_ATTN_PREP, K_ATTN_PREP_HALF, K_DOT_F32_R4,
     K_DOT_KQ8, K_EXPERT_GATE_UP_KQ8, K_EXPERT_DOWN_KQ8, K_ATTN_DEC, K_ATTN_DEC_HALF, K_ATTN_DEC_MERGE,
-    K_EXPERT_SUM_NORM, K_ROUTER_ONE, K_DOT_KQ3, K_EXPERT_GATE_UP_KQP, K_DOT_KQS, K_DOT_KQ3S, K_COUNT
+    K_EXPERT_SUM_NORM, K_ROUTER_ONE, K_DOT_KQ3, K_EXPERT_GATE_UP_KQP, K_DOT_KQS, K_DOT_KQ3S, K_DOT_GQ3_MIX, K_COUNT
 };
 static const char *const q36_kernel_names[K_COUNT] = {
     "q36_rmsnorm", "q36_rmsnorm_fast", "q36_dot_i8", "q36_gate", "q36_add",
@@ -104,6 +104,7 @@ static const char *const q36_kernel_names[K_COUNT] = {
     "q36_attn_prep", "q36_attn_prep_half", "q36_dot_f32_r4", "q36_dot_kq8", "q36_expert_gate_up_kq8",
     "q36_expert_down_kq8", "q36_attn_dec", "q36_attn_dec_half", "q36_attn_dec_merge", "q36_expert_sum_norm",
     "q36_router_one", "q36_dot_kq3", "q36_expert_gate_up_kqp", "q36_dot_kqs", "q36_dot_kq3s",
+    "q36_dot_gq3_mix",
 };
 
 static id<MTLDevice> g_device;
@@ -1825,10 +1826,53 @@ int q36_dot_f32(q36_tensor *y, q36_tensor *x, q36_tensor *w, int rows, int in, i
     return 1;
 }
 
+/* q36_dot_gq3 when a matrix has no 4-row kernel: one dispatch of q36_dot_gq3_mix, matrix m with kq[m] on the 4-row
+ * kernel's sums, any other on q36_dot_gq_row32's, which q36_dot_gq takes for one row when the type has 32 lanes a row
+ * (q36_gq_lanes). Before it a file that kept q, k and v in Q8_0 or Q5_K (Qwen3-30B-A3B IQ4_XS) ran them as three
+ * dispatches with QWEN36_QKV=1 too, since 0.1.25 limited the 4-row kernels to Q4_K, Q6_K and IQ4_XS: 769 dispatches a
+ * token with it and without (M5 Pro, 30 December 2026). 0 with nothing encoded when a matrix takes neither kernel. */
+static int q36_dot_gq3_mixed(q36_tensor *const y[3], q36_tensor *x, q36_tensor *const w[3], const int type[3],
+                             const float scale[3], int in, const int out[3], int n, const int kq[3]) {
+    if (g_pipe[K_DOT_GQ3_MIX].maxTotalThreadsPerThreadgroup < 64) return 0;
+    struct { uint32_t in, type[3], rb[3], out[3], groups[3], kq[3]; float scale[3]; } a =
+        {(uint32_t)in, {0}, {0}, {0}, {0}, {0}, {1, 1, 1}};
+    uint64_t groups = 0;
+    for (int m = 0; m < n; m++) {
+        uint64_t rb = q36_gq_fits(y[m], x, w[m], type[m], 1, in, out[m]);
+        if (!rb || (!kq[m] && q36_gq_lanes(type[m], in) != 32)) return 0;
+        a.type[m] = (uint32_t)type[m];
+        a.rb[m] = (uint32_t)rb;
+        a.out[m] = (uint32_t)out[m];
+        a.kq[m] = kq[m] ? 1u : 0u;
+        a.groups[m] = (uint32_t)(kq[m] ? (out[m] + 3) / 4 : out[m]);
+        a.scale[m] = scale[m];
+        groups += a.groups[m];
+    }
+    @autoreleasepool {
+        id<MTLComputeCommandEncoder> e = q36_encoder(K_DOT_GQ3_MIX);
+        if (!e) return 0;
+        for (int m = 0; m < 3; m++) q36_bind(e, w[m < n ? m : 0], (NSUInteger)m);
+        [e setBuffer:g_gq_table offset:0 atIndex:3];
+        q36_bind(e, x, 4);
+        for (int m = 0; m < 3; m++) q36_bind(e, y[m < n ? m : 0], (NSUInteger)(5 + m));
+        [e setBytes:&a length:sizeof(a) atIndex:8];
+        [e dispatchThreadgroups:MTLSizeMake((NSUInteger)((groups + 1) / 2), 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+    }
+    return 1;
+}
+
 int q36_dot_gq3(q36_tensor *const y[3], q36_tensor *x, q36_tensor *const w[3], const int type[3], const float scale[3],
                 int in, const int out[3], int n) {
-    if (g_exact || !q36_kq_on() || n < 2 || n > 3 || in < 256 || in % 256 || !q36_fits(x, (uint64_t)in * F4) ||
-        g_pipe[K_DOT_KQ3].maxTotalThreadsPerThreadgroup < 64) return 0;
+    if (g_exact || n < 2 || n > 3 || !q36_fits(x, (uint64_t)in * F4)) return 0;
+    /* each matrix as q36_dot_gq takes it for one row: the 4-row kernels for their types and whole 256-input blocks */
+    int kq[3] = {0, 0, 0}, every = 1;
+    for (int m = 0; m < n; m++) {
+        kq[m] = q36_kq_on() && q36_kq_type(type[m]) && in >= 256 && in % 256 == 0 &&
+                g_pipe[K_DOT_KQ].maxTotalThreadsPerThreadgroup >= 64;
+        every = every && kq[m];
+    }
+    if (!every || g_pipe[K_DOT_KQ3].maxTotalThreadsPerThreadgroup < 64)
+        return q36_dot_gq3_mixed(y, x, w, type, scale, in, out, n, kq);
     struct { uint32_t in, type[3], rb[3], out[3], groups[3]; float scale[3]; } a = {(uint32_t)in, {0}, {0}, {0}, {0}, {1, 1, 1}};
     uint64_t groups = 0;
     for (int m = 0; m < n; m++) {

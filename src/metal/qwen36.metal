@@ -4089,6 +4089,52 @@ kernel void q36_dot_kq3s(device const uchar *w0 [[buffer(0)]], device const ucha
     q36_kqs_out(s, sums, y, o0, p.out[m], p.scale[m], lane, sgi, nsg);
 }
 
+// Two or three matrices of one row of x in one dispatch when one of them has no 4-row kernel (QWEN36_QKV=1: a file
+// that keeps attention's q, k and v in Q8_0 or Q5_K, as Qwen3-30B-A3B IQ4_XS does, ran them as three
+// q36_dot_gq_row32 dispatches). Matrix m with kq[m] takes q36_dot_kq's sums, Q36_KR outputs a SIMD group; any other
+// q36_dot_gq_row32's, one output a SIMD group on 32 lanes: each output's sum is its one-matrix kernel's to the bit.
+// The SIMD groups are numbered across the matrices, groups[m] for matrix m (0 for none); a SIMD group's lanes all
+// take one matrix, so its sums are uniform.
+struct q36_gq3_args { uint in, type[3], rb[3], out[3], groups[3], kq[3]; float scale[3]; };
+kernel void q36_dot_gq3_mix(device const uchar *w0 [[buffer(0)]], device const uchar *w1 [[buffer(1)]],
+                            device const uchar *w2 [[buffer(2)]], device const int *tab [[buffer(3)]],
+                            device const float *x [[buffer(4)]], device float *y0 [[buffer(5)]],
+                            device float *y1 [[buffer(6)]], device float *y2 [[buffer(7)]],
+                            constant q36_gq3_args &p [[buffer(8)]],
+                            uint tg [[threadgroup_position_in_grid]],
+                            ushort lane [[thread_index_in_simdgroup]],
+                            ushort sgi [[simdgroup_index_in_threadgroup]], ushort nsg [[simdgroups_per_threadgroup]],
+                            ushort tid [[thread_index_in_threadgroup]]) {
+    Q36_KQ_TABLE;   // before any SIMD group returns: every thread reaches the barrier
+    uint g = tg * nsg + sgi, m = 0;
+    if (g >= p.groups[0]) {
+        g -= p.groups[0];
+        m = 1;
+        if (g >= p.groups[1]) {
+            g -= p.groups[1];
+            m = 2;
+            if (g >= p.groups[2]) return;
+        }
+    }
+    device const uchar *w = m == 0 ? w0 : m == 1 ? w1 : w2;
+    device float *y = m == 0 ? y0 : m == 1 ? y1 : y2;
+    const uint out = p.out[m];
+    const float scale = p.scale[m];
+    if (p.kq[m]) {
+        const uint o0 = g * Q36_KR;
+        float s[Q36_KR] = {0, 0, 0, 0};
+        q36_kq_rows<Q36_KR>(p.type[m], w, p.rb[m], o0, out - 1, x, p.in / 256, lane, s, kv, tab);
+        for (uint r = 0; r < Q36_KR; r++) {
+            float sum = simd_sum(s[r]);
+            if (lane == 0 && o0 + r < out) y[o0 + r] = scale != 1.f ? sum * scale : sum;
+        }
+    } else {
+        // g < groups[m] = out: q36_dot_gq_lanes<32> of output g
+        float sum = q36_gq_lanes_sum(q36_gqf_part(p.type[m], w + ulong(g) * p.rb[m], x, p.in, lane, 32, tab), 32);
+        if (lane == 0) y[g] = scale != 1.f ? sum * scale : sum;
+    }
+}
+
 // q36_expert_gate_up_kq with gate and up read together (QWEN36_GU_PAIR=1): a SIMD group takes outputs i0 and i0 + 1,
 // their gate rows and up rows in one q36_kq_rows2 pass, x loaded once for the four. Gate and up of one type.
 kernel void q36_expert_gate_up_kqp(device const float *x [[buffer(0)]], device const int *ids [[buffer(1)]],
