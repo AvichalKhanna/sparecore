@@ -1836,9 +1836,13 @@ static void bd_gemv_i8_go(dim3 g, size_t sm, size_t smem_max, cudaStream_t st, f
         coli_launch(bd_gemv_i8_k<T, NR, GQ, XS>, g, 256, sm, st, y, x, W, tab, I, O, rowWords, S, nr, lpr, gq, (const bd_u32 *)nullptr);
     }
 }
+#include "sc_gemv_q4k.cuh"
 template <int T>
 static int bd_gemv_i8_launch(float *y, const float *x, const bd_u32 *W, const bd_u32 *tab, int I, int O, int rowWords, int S,
                              size_t smem_max, cudaStream_t st, const bd_u32 *Wu = nullptr) {
+    /* a decode step's Q4_K row, alone or a SwiGLU's gate and up: sc_gemv_q4k.cuh (GTX 1650: the GLU 88% of the
+     * bandwidth, 9728 x 2560 83%, against 62-68% here) */
+    if constexpr (T == 12) if (S == 1 && sc_gemv_q4k_launch(y, x, W, Wu, (size_t)rowWords * 4, I, O, st)) return 1;
     int nr = S < BD_GEMV_NR ? S : BD_GEMV_NR;
     while (nr > 1 && bd_gemv_i8_smem(T, I, nr) > smem_max) nr--;
     size_t sm = bd_gemv_i8_smem(T, I, nr);
