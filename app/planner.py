@@ -28,6 +28,7 @@ METAL_ROOM_GB = 0.25      # a Mac reading the whole model in place: left free be
 TIGHT_GB = 0.45           # below this Windows starts paging the cache out (measured)
 VRAM_KEPT_GIB = 1.5       # of the free VRAM: the conversation, staging buffers and the display
 COMMIT_SPARE_GB = 0.9     # beyond the cache and the GPU's part: the conversation, the CUDA context, and some room
+VRAM_WHOLE_KEPT_GIB = 0.6 # a model with no experts that fits whole: the KV cache, the chain's buffers and the display
 VRAM_LEAST_GIB = 0.8      # below this the GPU is not worth starting
 MIN_COMPUTE = 7.5         # GTX 16 series; the shipped GPU code has nothing older
 VULKAN_KEPT_GIB = 1.3     # of a Vulkan card's free memory: the engine keeps 1 GiB back itself, and the conversation
@@ -113,6 +114,12 @@ def make_plan(facts, snap, use_gpu=True, backends=("cuda",), igpu=False):
     elif use_gpu and cards:
         index, card = max(cards, key=lambda c: c[1]["free"])
         vram = math.floor((card["free"] / GIB - VRAM_KEPT_GIB) * 10) / 10
+        # a model with no experts whose dense part and output layer fit whole: the budget is that, not the free VRAM less
+        # 1.5 GiB. One matrix left on the CPU keeps the CUDA chain off for every layer (measured, Qwen3-4B on a
+        # GTX 1650: the 1.5 GiB kept back left 2.3 GiB, three matrices short; 13 tok/s, with the budget 47 tok/s)
+        whole = math.ceil(((dense + embed) * GB / GIB + 0.15) * 10) / 10
+        if not moe and vram < whole <= card["free"] / GIB - VRAM_WHOLE_KEPT_GIB:
+            vram = whole
         if vram < VRAM_LEAST_GIB:
             warnings.append(f"only {card['free'] / GIB:.1f} GB of GPU memory is free, so the GPU is not used")
             vram = 0.0
