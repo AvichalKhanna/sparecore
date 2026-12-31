@@ -861,7 +861,7 @@ static int load_tokenizer_gguf(const gguf_ctx *g){
 }
 
 /* Decode token ids to text using g_tok, writing to stdout. Handles Qwen's
- * byte-representation markers (Ġ=space, Ċ=newline, ▁=space) and <0xXX> byte
+ * byte-representation markers (Ä =space, ÄŠ=newline, â–=space) and <0xXX> byte
  * fallback. Only active when a tokenizer was loaded. */
 /* ---- streaming / incremental decode support ---- */
 static int    g_stream = 0;            /* 1 = emit tokens as they are generated */
@@ -907,8 +907,8 @@ static int json_escape(const unsigned char *s, int n, char *out, int outsz){
  * sequence stays in buf. Returns bytes written to out. The codepoints are
  * taken after every byte, so buf only ever holds a partial one (at most
  * three bytes): appending the whole token first cut every byte past the
- * 16th, and a Cyrillic word is often a token longer than that (" экскурсии"
- * 19 bytes, " удовольствием" 27), #2492. */
+ * 16th, and a Cyrillic word is often a token longer than that (" ÑÐºÑÐºÑƒÑ€ÑÐ¸Ð¸"
+ * 19 bytes, " ÑƒÐ´Ð¾Ð²Ð¾Ð»ÑŒÑÑ‚Ð²Ð¸ÐµÐ¼" 27), #2492. */
 static int utf8_drain(unsigned char *buf, int *bn, const unsigned char *b, int n, unsigned char *out, int *outn){
     *outn = 0;
     for (int k=0;k<n;k++){
@@ -1312,7 +1312,7 @@ typedef struct {
  * run, so it carries its own meters. Only touched when the lever is on. */
 typedef struct {
     uint64_t slots, swaps, swaps_vram;    /* chosen slots; not in the true top-K; of those, VRAM-resident */
-    uint64_t agree_hit, agree_tot;        /* |chosen ∩ true top-K| summed, K summed */
+    uint64_t agree_hit, agree_tot;        /* |chosen âˆ© true top-K| summed, K summed */
     double kl_sum; uint64_t kl_n;         /* mean KL(true top-K mass || chosen mass) */
 } RouteStats;
 
@@ -1734,6 +1734,7 @@ static inline float *falloc(int64_t n) { return coli_falloc(n); }
 
 #include "matmul_f32.h"   /* y[S,O] = x[S,I] @ W^T, W [O,I] f32 row-major */
 #include "kv16.h"
+#include "kv_k8v4.h"   /* Q36_KV=k8v4: 8-bit keys, 4-bit values, rotated */
 
 /* ---- the KV cache's numbers (kv16.h) ------------------------------------------------
  * K and V are kept as float16: half the RAM of float32, each value clamped to +-65504 and
@@ -1749,9 +1750,19 @@ static inline int q36_kv16(void) {
     return g_q36_kv16;
 }
 static inline size_t q36_kv_es(void) { return q36_kv16() ? sizeof(uint16_t) : sizeof(float); }
+/* Q36_KV=k8v4 (kv_k8v4.h), the default: decided once, before the first cache is allocated
+ * (q36_kvq_decide), and float16 where a part of the engine reads the cache's float16 rows
+ * itself. g_q36_kvq: -1 undecided, 0 float16/float32, 1 k8v4. */
+static int g_q36_kvq = -1;
+static inline int q36_kvq(void) { return g_q36_kvq > 0; }
+/* the bytes of n values of K (which 0) or V (which 1), as the cache keeps them */
+static inline size_t q36_kv_bytes(int which, int64_t n) { return q36_kvq() ? kvq_bytes(which, n) : (size_t)n * q36_kv_es(); }
+/* idx counts values from the array's start; with k8v4 it is a row's first value (a multiple of 32) */
+static inline void *q36_kv_ptrw(void *base, int64_t idx, int which) { return (char *)base + q36_kv_bytes(which, idx); }
 static inline void *q36_kv_ptr(void *base, int64_t idx) { return (char *)base + idx * (int64_t)q36_kv_es(); }
-static inline void q36_kv_put(void *base, int64_t idx, const float *src, int64_t n) {
-    if (q36_kv16()) kv16_pack((uint16_t *)base + idx, src, n);
+static inline void q36_kv_put(void *base, int64_t idx, const float *src, int64_t n, int layer, int which) {
+    if (q36_kvq()) kvq_put_row((uint8_t *)q36_kv_ptrw(base, idx, which), src, (int)n, layer, which);
+    else if (q36_kv16()) kv16_pack((uint16_t *)base + idx, src, n);
     else memcpy((float *)base + idx, src, (size_t)n * sizeof(float));
 }
 static inline float q36_kv_dot(const float *q, const void *base, int64_t idx, int n) {
@@ -1943,7 +1954,7 @@ static int xf_run_mode(Model *m) { return xf_r16(m) ? XF_MODE_R16 : xf_a32(m) ? 
 
 /* The single offer decision the decode path makes for a routed expert: offer
  * whichever format the container actually packed, exactly what tier_warmstart
- * does (int4 → the packed g4/u4/d4, int8 → the live RAM weights, tier fmt=1
+ * does (int4 â†’ the packed g4/u4/d4, int8 â†’ the live RAM weights, tier fmt=1
  * since #1334). moe()'s resident offer, the pilot-prefetch lookahead, and the
  * #1391 test all call THIS function, so the gate can't drift between them.
  * Read-only: never frees, never rewrites -- ownership stays in warmstart
@@ -5853,10 +5864,10 @@ static void load_expert_merged(Model *m, int layer, int eid, Slot *s) {
     st_tensor *tw = st_find(&m->S, nm), *ts = st_find(&m->S, qsnm);
     int64_t want_mixed = ng + nd;   /* gate|up packed int4 (ng bytes) + down int8 (nd bytes) */
     if (!tw || (tw->nbytes != want_w && tw->nbytes != want_w / 2 && tw->nbytes != want_mixed)) {
-        fprintf(stderr, "%s: expert weight is %lld bytes — expected %lld (int8), %lld (int4) or %lld (int4 gate/up + int8 down)\n",
+        fprintf(stderr, "%s: expert weight is %lld bytes â€” expected %lld (int8), %lld (int4) or %lld (int4 gate/up + int8 down)\n",
                 nm, (long long)(tw ? tw->nbytes : -1), (long long)want_w, (long long)(want_w / 2), (long long)want_mixed); exit(1); }
     if (!ts || ts->numel != want_s) {
-        fprintf(stderr, "%s: scale array is %lld elems — expected %lld (refusing)\n",
+        fprintf(stderr, "%s: scale array is %lld elems â€” expected %lld (refusing)\n",
                 qsnm, (long long)(ts ? ts->numel : -1), (long long)want_s); exit(1); }
     /* int4 detection by ON-DISK SIZE (robust against a mislabeled meta.ebits, e.g. the
        i8 container whose meta says ebits=4 but stores int8).  True int4 packed uint8 is
@@ -5869,7 +5880,7 @@ static void load_expert_merged(Model *m, int layer, int eid, Slot *s) {
          * slot's g|u block, copy down's int8 rows behind them. No packed copy is
          * kept: the tier does not take this layout yet (main refuses it). */
         static int noted_m = 0;
-        if (!noted_m) { fprintf(stderr, "[qwen36] mixed expert layout detected (int4 gate/up, int8 down) — unpacking gate/up to int8 in slot\n"); noted_m = 1; }
+        if (!noted_m) { fprintf(stderr, "[qwen36] mixed expert layout detected (int4 gate/up, int8 down) â€” unpacking gate/up to int8 in slot\n"); noted_m = 1; }
         uint8_t *raw = (uint8_t *)malloc((size_t)want_mixed);
         if (!raw) { fprintf(stderr, "OOM reading mixed expert %s\n", nm); exit(1); }
         st_read_raw(&m->S, nm, raw, 1);
@@ -5884,7 +5895,7 @@ static void load_expert_merged(Model *m, int layer, int eid, Slot *s) {
     if (tw->nbytes == want_w / 2) {
         static int noted = 0;   /* the Metal graph's readers come here from four threads: said once */
         if (!__atomic_exchange_n(&noted, 1, __ATOMIC_RELAXED))
-            fprintf(stderr, "[qwen36] int4 packed weights detected — %s\n", s->pw ? (xf_r16(m) ? "kept int4, rows interleaved by 16 for expert_ffn.h (Q36_ILV16=0 keeps the rows)" : "kept int4, repacked planar for expert_ffn.h") : "unpacking to int8 in slot");
+            fprintf(stderr, "[qwen36] int4 packed weights detected â€” %s\n", s->pw ? (xf_r16(m) ? "kept int4, rows interleaved by 16 for expert_ffn.h (Q36_ILV16=0 keeps the rows)" : "kept int4, repacked planar for expert_ffn.h") : "unpacking to int8 in slot");
         /* The packed bytes pass through a block the thread keeps (one per thread
          * that loads experts, 1.5 MB on the 35B, never given back). Allocated and
          * freed for every miss, a block this size is mapped, zeroed and unmapped
@@ -5970,7 +5981,7 @@ static void load_expert_merged(Model *m, int layer, int eid, Slot *s) {
 }
 
 /* Robust int4 detection by on-disk size of one expert tensor (ignores a possibly
- * mislabeled meta.ebits — cf. load_expert_merged).  Returns 1 if the container
+ * mislabeled meta.ebits â€” cf. load_expert_merged).  Returns 1 if the container
  * stores true int4 packed weights, 0 otherwise.  Used to pick the Vulkan
  * pipeline at init time. */
 static int container_layer_is_int4(Model *m, int layer) {
@@ -6520,7 +6531,7 @@ static void expert_fetch(Model *m, int layer, int eid, Slot **out, int hold) {
             if (!loading) { fprintf(stderr, "qwen36: layer %d: all %d expert slots held, none loading\n", layer, lc->n); exit(1); }
             /* EVERY slot is in flight: each buffer is owned by an unlocked pread
              * in the pilot worker (or a demand load) that will publish into it.
-             * The old last resort (lru=0) stole such a slot mid-load — two writers
+             * The old last resort (lru=0) stole such a slot mid-load â€” two writers
              * racing the same slab, then whichever published last decided the
              * expert id the resident bytes answered to. Wait for a publish instead
              * and rescan; in-flight always drains because a load either finishes
@@ -6529,7 +6540,7 @@ static void expert_fetch(Model *m, int layer, int eid, Slot **out, int hold) {
              * Taken verbatim from olmoe.c, which this cache derives from and
              * where this exact fallback was deleted for exactly this reason.
              * Reachable whenever cap is smaller than the number of candidates a
-             * layer has in flight — PILOT queues up to 128 per layer — i.e. on
+             * layer has in flight â€” PILOT queues up to 128 per layer â€” i.e. on
              * any small-RAM box, and it corrupts silently rather than crashing. */
             pthread_mutex_unlock(&g_pilot_mx);
             sleep_ms(1);
@@ -6848,7 +6859,17 @@ static inline void attention_task(const Model *m, const Layer *l, int layer,
     const int64_t ss = sc_stride;
 
     /* 1. QK scores: cache rows [t0, tc) then scratch rows [tc, qpos] */
-    if (kv16) {
+    float kvq_q[KVQ_MAXD * 16];   /* k8v4: the group's queries rotated as the keys were (kv16 == 2) */
+    if (kv16 == 2) {
+        for (int g = 0; g < gq; g++) {
+            memcpy(kvq_q + (int64_t)g*kvd, qbase + (int64_t)g*hd, (size_t)kvd * sizeof(float));
+            kvq_rotate(kvq_q + (int64_t)g*kvd, kvd, layer, 0);
+        }
+        for (int t = t0; t < tc; t++) {
+            const uint8_t *krow = (const uint8_t *)q36_kv_ptrw((void *)Kl, q36_kv_at(m, layer, kvh, t), 0);
+            for (int g = 0; g < gq; g++) sc[(int64_t)g*ss + t - t0] = kvq_dot_k(kvq_q + (int64_t)g*kvd, krow, kvd) * scale;
+        }
+    } else if (kv16) {
         if (gq == 1) {
             for (int t = t0; t < tc; t++)
                 sc[t - t0] = kv16_dot_lanes(qbase, (const uint16_t *)Kl + q36_kv_at(m, layer, kvh, t), kvd) * scale;
@@ -6915,7 +6936,18 @@ static inline void attention_task(const Model *m, const Layer *l, int layer,
     }
 
     /* 3. PV accumulation: cache rows [t0, tc) then scratch rows [tc, qpos] */
-    if (kv16) {
+    if (kv16 == 2) {   /* k8v4: the sum in the rotated space (kvq_q, free now), rotated back once a head */
+        for (int64_t i = 0; i < (int64_t)gq*kvd; i++) kvq_q[i] = 0;
+        for (int t = t0; t < tc; t++) {
+            const uint8_t *vrow = (const uint8_t *)q36_kv_ptrw((void *)Vl, q36_kv_at(m, layer, kvh, t), 1);
+            for (int g = 0; g < gq; g++) kvq_axpy_v(kvq_q + (int64_t)g*kvd, sc[(int64_t)g*ss + t - t0], vrow, kvd);
+        }
+        for (int g = 0; g < gq; g++) {
+            float *acc = kvq_q + (int64_t)g*kvd, *cx = cbase + (int64_t)g*hd;
+            kvq_unrotate(acc, kvd, layer, 1);
+            for (int dd = 0; dd < kvd; dd++) cx[dd] += acc[dd];
+        }
+    } else if (kv16) {
         if (gq == 1) {
             for (int t = t0; t < tc; t++)
                 kv16_axpy(cbase, sc[t - t0], (const uint16_t *)Vl + q36_kv_at(m, layer, kvh, t), kvd);
@@ -6982,7 +7014,7 @@ static void attention_scores_ctx(Model *m, Layer *l, int layer,
         if (S == 1 && gq < 4) gq = 1;
     }
     const int nsub = q_per_kv / gq;
-    const int kv16 = q36_kv16();
+    const int kv16 = q36_kvq() ? 2 : q36_kv16();   /* 2: k8v4 (kv_k8v4.h) */
     int max_len = 0;
     for (int s = 0; s < S; s++) {
         int qpos = mr ? mr[s].pos : pos_base + s;
@@ -7109,8 +7141,8 @@ static void attention(Model *m, Layer *l, int layer, float *x, int S, int pos_ba
         for (int s = 0; s < S; s++) for (int kvh = 0; kvh < KV; kvh++) {
             int t = mr ? mr[s].pos : pos_base + s;
             void *Kl = mr ? mr[s].seq->K[layer] : m->K[layer], *Vl = mr ? mr[s].seq->V[layer] : m->V[layer];
-            q36_kv_put(Kl, q36_kv_at(m, layer, kvh, t), k + (int64_t)s*KV*kvd + kvh*kvd, kvd);
-            q36_kv_put(Vl, q36_kv_at(m, layer, kvh, t), vv + (int64_t)s*KV*kvd + kvh*kvd, kvd);
+            q36_kv_put(Kl, q36_kv_at(m, layer, kvh, t), k + (int64_t)s*KV*kvd + kvh*kvd, kvd, layer, 0);
+            q36_kv_put(Vl, q36_kv_at(m, layer, kvh, t), vv + (int64_t)s*KV*kvd + kvh*kvd, kvd, layer, 1);
         }
     /* The rows before the step's: still in the ring. ring_pos is every sliding layer's, and the
      * first one writes the step's rows into it after its scores: a step longer than the spare
@@ -7133,8 +7165,8 @@ static void attention(Model *m, Layer *l, int layer, float *x, int S, int pos_ba
             int t = mr ? mr[s].pos : pos_base + s;
             void *Kl = mr ? mr[s].seq->K[layer] : m->K[layer], *Vl = mr ? mr[s].seq->V[layer] : m->V[layer];
             for (int kvh = 0; kvh < KV; kvh++) {
-                q36_kv_put(Kl, q36_kv_at(m, layer, kvh, t), k + (int64_t)s*KV*kvd + kvh*kvd, kvd);
-                q36_kv_put(Vl, q36_kv_at(m, layer, kvh, t), vv + (int64_t)s*KV*kvd + kvh*kvd, kvd);
+                q36_kv_put(Kl, q36_kv_at(m, layer, kvh, t), k + (int64_t)s*KV*kvd + kvh*kvd, kvd, layer, 0);
+                q36_kv_put(Vl, q36_kv_at(m, layer, kvh, t), vv + (int64_t)s*KV*kvd + kvh*kvd, kvd, layer, 1);
             }
             int *rp = mr ? mr[s].seq->ring_pos : m->ring_pos;
             if (rp) rp[t % ring] = t;
@@ -8405,7 +8437,7 @@ static void moe(Model *m, Layer *l, int layer, float *x, int S, float *out) {
     moe_ex(m, l, layer, x, S, out, NULL, 0);
 }
 
-/* Gated DeltaNet (linear_attention) forward — recurrent gated-delta-rule.
+/* Gated DeltaNet (linear_attention) forward â€” recurrent gated-delta-rule.
  * Mirrors HF Qwen3_5MoeGatedDeltaNet with a carried causal-conv ring + recurrent
  * state S[h]=[kdim,vdim]. The conv ring and S persist in m->DN_conv/rec[layer]
  * across step() calls (prefill chunk -> decode tokens). Math validated
@@ -8948,6 +8980,21 @@ typedef struct {
  * sees a STOP or CANCEL there returns 0 with control->result set: the chunks before it
  * stand on the device, and step_ex_control drops the whole prompt (q36_prefill_abort). */
 static Q36StepControl *g_q36_ctl;
+/* mine: a served prompt's reading progress for the client ("PREFILL <id> <done> <total>" on stdout, at most twice a
+ * second): set around the prompt's read in the serve loop, counted a layer at a time (a chunk's rows times the share
+ * of its layers done), so the chat shows how much is read and how long is left from the rate it sees. */
+static struct { const char *id; int base, total; double last; } g_q36_prog;
+static void q36_prog_report(int pos_base, int n, int layer, int layers) {
+    if (!g_q36_prog.id || g_q36_prog.total < 1 || layers < 1) return;
+    const double t = now_s();
+    if (t - g_q36_prog.last < 0.5) return;
+    g_q36_prog.last = t;
+    long long done = (long long)(pos_base - g_q36_prog.base) + (long long)n * layer / layers;
+    if (done < 0) done = 0;
+    if (done > g_q36_prog.total) done = g_q36_prog.total;
+    printf("PREFILL %s %lld %d\n", g_q36_prog.id, done, g_q36_prog.total);
+    fflush(stdout);
+}
 static inline int q36_chunk_control(void) {
     return g_q36_ctl && (g_q36_ctl->result = g_q36_ctl->poll(g_q36_ctl->ctx)) != 0;
 }
@@ -8960,6 +9007,7 @@ static int layers_forward_control(Model *m, float *x, int S, int pos_base,
     float *nrm = falloc((int64_t)S*D), *tmp = falloc((int64_t)S*D);
     for (int i = layer_begin; i < layer_end; i++) {
         if (control && (control->result = control->poll(control->ctx))) break;
+        if (control) q36_prog_report(pos_base, S, i - layer_begin, layer_end - layer_begin);
         Layer *l = &m->L[i];
         for (int s = 0; s < S; s++) rmsnorm_row(nrm + (int64_t)s*D, x + (int64_t)s*D, l->in_ln, D, c->eps);
         double _t0 = tm_now();
@@ -9531,7 +9579,7 @@ static int q36_seq_alloc(Model *m, Q36Seq *q) {
     for (int i = 0; ok && i < n; i++) {
         if (c->is_attn[i]) {
             size_t kv = (size_t)c->kv_heads * q36_kv_rows(m, i) * c->k_head_dim;
-            q->K[i] = malloc(kv * q36_kv_es()); q->V[i] = malloc(kv * q36_kv_es());
+            q->K[i] = malloc(q36_kv_bytes(0, kv)); q->V[i] = malloc(q36_kv_bytes(1, kv));
             ok = q->K[i] && q->V[i];
         } else if (m->DN_rec[i]) {
             q->DN_rec[i] = calloc(q36_rec_cells(c), sizeof(float));
@@ -9973,10 +10021,10 @@ static void q36_park_free(Model *m) {
     memset(&g_q36_park, 0, sizeof g_q36_park);
 }
 /* rows [0, r) of a K or V cache of `rows` rows a head, head by head, between it and a copy */
-static void q36_park_copy(const Cfg *c, void *kv, int rows, void *copy, int r, int out) {
-    const size_t es = q36_kv_es(), D = (size_t)c->k_head_dim, b = (size_t)r * D * es;
+static void q36_park_copy(const Cfg *c, void *kv, int rows, void *copy, int r, int out, int which) {
+    const size_t D = (size_t)c->k_head_dim, b = q36_kv_bytes(which, (int64_t)r * D), hb = q36_kv_bytes(which, (int64_t)rows * D);
     for (int h = 0; h < c->kv_heads; h++) {
-        char *a = (char *)kv + (size_t)h * rows * D * es, *p = (char *)copy + (size_t)h * b;
+        char *a = (char *)kv + (size_t)h * hb, *p = (char *)copy + (size_t)h * b;
         if (out) memcpy(p, a, b); else memcpy(a, p, b);
     }
 }
@@ -9999,11 +10047,11 @@ static void q36_park(Model *m, int np, int max_tok) {
     for (int i = 0; ok && i < c->n_layers; i++) {
         if (!c->is_attn[i] || !m->K[i] || !m->V[i]) continue;
         int r = q36_park_rows(m, i, n);
-        size_t b = (size_t)c->kv_heads * r * D * es;
-        ok = (g_q36_park.K[i] = malloc(b)) != NULL && (g_q36_park.V[i] = malloc(b)) != NULL;
+        ok = (g_q36_park.K[i] = malloc((size_t)c->kv_heads * q36_kv_bytes(0, (int64_t)r * D))) != NULL &&
+             (g_q36_park.V[i] = malloc((size_t)c->kv_heads * q36_kv_bytes(1, (int64_t)r * D))) != NULL;
         if (ok) {
-            q36_park_copy(c, m->K[i], q36_kv_rows(m, i), g_q36_park.K[i], r, 1);
-            q36_park_copy(c, m->V[i], q36_kv_rows(m, i), g_q36_park.V[i], r, 1);
+            q36_park_copy(c, m->K[i], q36_kv_rows(m, i), g_q36_park.K[i], r, 1, 0);
+            q36_park_copy(c, m->V[i], q36_kv_rows(m, i), g_q36_park.V[i], r, 1, 1);
         }
     }
     if (ok && m->kv_ring && m->ring_pos) {
@@ -10016,8 +10064,8 @@ static void q36_park(Model *m, int np, int max_tok) {
         size_t b = (size_t)c->kv_heads * r * D * es;
         ok = (g_q36_park.mk = malloc(b)) != NULL && (g_q36_park.mv = malloc(b)) != NULL;
         if (ok) {
-            q36_park_copy(c, p->Kc, p->stride, g_q36_park.mk, r, 1);
-            q36_park_copy(c, p->Vc, p->stride, g_q36_park.mv, r, 1);
+            q36_park_copy(c, p->Kc, p->stride, g_q36_park.mk, r, 1, 0);
+            q36_park_copy(c, p->Vc, p->stride, g_q36_park.mv, r, 1, 1);
             g_q36_park.mtp_rows = r; g_q36_park.mtp_stride = p->stride;
         }
     }
@@ -10051,13 +10099,13 @@ static void q36_unpark(Model *m) {
     for (int i = 0; i < c->n_layers; i++) {
         if (!g_q36_park.K[i] || !m->K[i] || !m->V[i]) continue;
         int r = q36_park_rows(m, i, g_q36_park.rows);
-        q36_park_copy(c, m->K[i], q36_kv_rows(m, i), g_q36_park.K[i], r, 0);
-        q36_park_copy(c, m->V[i], q36_kv_rows(m, i), g_q36_park.V[i], r, 0);
+        q36_park_copy(c, m->K[i], q36_kv_rows(m, i), g_q36_park.K[i], r, 0, 0);
+        q36_park_copy(c, m->V[i], q36_kv_rows(m, i), g_q36_park.V[i], r, 0, 1);
     }
     if (g_q36_park.ring_pos && m->ring_pos) memcpy(m->ring_pos, g_q36_park.ring_pos, (size_t)m->kv_ring * sizeof(int));
     if (g_q36_park.mk && p->Kc && p->Vc) {
-        q36_park_copy(c, p->Kc, p->stride, g_q36_park.mk, g_q36_park.mtp_rows, 0);
-        q36_park_copy(c, p->Vc, p->stride, g_q36_park.mv, g_q36_park.mtp_rows, 0);
+        q36_park_copy(c, p->Kc, p->stride, g_q36_park.mk, g_q36_park.mtp_rows, 0, 0);
+        q36_park_copy(c, p->Vc, p->stride, g_q36_park.mv, g_q36_park.mtp_rows, 0, 1);
     }
     int head = 1;
 #ifdef COLI_VULKAN
@@ -10133,6 +10181,8 @@ static void q36_park_decide(Model *m, const int *ids, int np, int max_tok) {
 #include "prefix_store.h"
 static ColiPrefixStore g_q36_ps;
 static int g_q36_ps_init;
+static char g_q36_model_dir[4096];   /* SNAP, for the store's SSD tier (main sets it) */
+static Model *g_q36_ps_model;        /* the Model the store's state writer and reader size their arrays by */
 /* The MiB the expert cache will still take: its slots not filled yet, at a slot's size as the
  * cache was sized (qwen36_cap_for_ram; a GGUF's, its largest expert). Its slots fill as the
  * experts are routed, so the RAM free at the first request still holds them: the store's
@@ -10149,6 +10199,62 @@ static double q36_cache_unfilled_mb(const Model *m) {
     for (int i = 0; i < c->n_layers; i++) if (m->cache[i].cap > m->cache[i].n) n += m->cache[i].cap - m->cache[i].n;
     return n * slot / 1048576.0;
 }
+/* a checkpoint's state (Q36PsState) to and from the store's SSD tier: each DeltaNet layer's recurrence
+ * and conv window, then the rings' rows and positions; the sizes are the Model's (n_layers checked) */
+typedef struct { Q36PinState *st; void **rk, **rv; int *ring_pos; int R, n_layers; } Q36PsState;
+static void q36_ps_state_free(void *v);
+static int q36_ps_state_write(void *ctx, FILE *f, const void *state) {
+    const Model *m = (const Model *)ctx; const Cfg *c = &m->c;
+    const Q36PsState *x = (const Q36PsState *)state;
+    if (!x || !x->st || x->n_layers != c->n_layers || x->st->mtp_valid) return 0;
+    const size_t nr = q36_rec_cells(c), nc = (size_t)c->dn_conv_dim * (c->dn_convk - 1);
+    int hdr[2] = { x->n_layers, x->R };
+    if (fwrite(hdr, sizeof hdr, 1, f) != 1) return 0;
+    for (int i = 0; i < c->n_layers; i++) {
+        if (c->is_attn[i]) continue;
+        if (!x->st->rec[i] || !x->st->conv[i]) return 0;
+        if (fwrite(x->st->rec[i], sizeof(float), nr, f) != nr || fwrite(x->st->conv[i], sizeof(float), nc, f) != nc) return 0;
+    }
+    if (x->R) {
+        const size_t rb = (size_t)c->kv_heads * x->R * c->k_head_dim * q36_kv_es();
+        if (!x->ring_pos || fwrite(x->ring_pos, sizeof(int), (size_t)x->R, f) != (size_t)x->R) return 0;
+        for (int i = 0; i < c->n_layers; i++) {
+            if (!c->is_attn[i] || !x->rk || !x->rk[i]) continue;
+            if (fwrite(x->rk[i], 1, rb, f) != rb || fwrite(x->rv[i], 1, rb, f) != rb) return 0;
+        }
+    }
+    return 1;
+}
+static void *q36_ps_state_read(void *ctx, FILE *f, size_t state_bytes) {
+    (void)state_bytes;
+    const Model *m = (const Model *)ctx; const Cfg *c = &m->c;
+    int hdr[2];
+    if (fread(hdr, sizeof hdr, 1, f) != 1 || hdr[0] != c->n_layers || hdr[1] < 0) return NULL;
+    const size_t nr = q36_rec_cells(c), nc = (size_t)c->dn_conv_dim * (c->dn_convk - 1);
+    Q36PsState *x = (Q36PsState *)calloc(1, sizeof *x);
+    if (!x) return NULL;
+    x->n_layers = c->n_layers; x->R = hdr[1];
+    Q36PinState *st = x->st = (Q36PinState *)calloc(1, sizeof *st);
+    int ok = st && (st->rec = (float **)calloc((size_t)c->n_layers, sizeof(float *))) &&
+             (st->conv = (float **)calloc((size_t)c->n_layers, sizeof(float *)));
+    if (st) st->n_layers = c->n_layers;
+    for (int i = 0; ok && i < c->n_layers; i++) {
+        if (c->is_attn[i]) continue;
+        ok = (st->rec[i] = (float *)malloc(nr * sizeof(float))) && (st->conv[i] = (float *)malloc(nc * sizeof(float))) &&
+             fread(st->rec[i], sizeof(float), nr, f) == nr && fread(st->conv[i], sizeof(float), nc, f) == nc;
+    }
+    if (ok && x->R) {
+        const size_t rb = (size_t)c->kv_heads * x->R * c->k_head_dim * q36_kv_es();
+        ok = (x->ring_pos = (int *)malloc((size_t)x->R * sizeof(int))) && fread(x->ring_pos, sizeof(int), (size_t)x->R, f) == (size_t)x->R &&
+             (x->rk = (void **)calloc((size_t)c->n_layers, sizeof(void *))) && (x->rv = (void **)calloc((size_t)c->n_layers, sizeof(void *)));
+        for (int i = 0; ok && i < c->n_layers; i++) {
+            if (!c->is_attn[i] || !(m->kv_ring && c->win_layer && c->win_layer[i])) continue;
+            ok = (x->rk[i] = malloc(rb)) && (x->rv[i] = malloc(rb)) && fread(x->rk[i], 1, rb, f) == rb && fread(x->rv[i], 1, rb, f) == rb;
+        }
+    }
+    if (!ok) { q36_ps_state_free(x); return NULL; }
+    return x;
+}
 /* The store, set up once: less_mb, RAM the engine will still take that the free RAM holds now */
 static void q36_ps_open(double less_mb) {
     if (g_q36_ps_init) return;
@@ -10156,19 +10262,33 @@ static void q36_ps_open(double less_mb) {
     double avail = compat_mem_available_gb() * 1024.0;
     if (avail > 0) { avail -= less_mb; if (avail < 1.0) avail = 1.0; }   /* known: what is left of it */
     coli_ps_init_env(&g_q36_ps, kv_prefix_off(), avail);
+    /* the SSD tier: a folder beside the model unless COLI_PREFIX_SSD_DIR names one */
+    if (g_q36_ps.on && g_q36_ps_model) {
+        char dir[4200] = "";
+        if (g_q36_model_dir[0]) {
+            snprintf(dir, sizeof dir, "%s/prefix_ssd", g_q36_model_dir);
+#ifdef _WIN32
+            _mkdir(dir);
+#else
+            mkdir(dir, 0755);
+#endif
+        }
+        coli_ps_disk_open(&g_q36_ps, dir, q36_ps_state_write, q36_ps_state_read, g_q36_ps_model);
+    }
 }
 static int q36_ps_on(const Model *m) {
+    if (!g_q36_ps_model) g_q36_ps_model = (Model *)m;
     q36_ps_open(q36_cache_unfilled_mb(m));
     /* the graph keeps its state on the GPU: the store's copies are the CPU engine's (QWEN_GRAPH) */
     int kvdev = 0;
 #ifdef COLI_CUDA
-    kvdev = mine_kvdev_env();   /* MINE_KVDEV: the store copies the host's rows, which the device holds alone */
+    kvdev = mine_kvdev_env() || g_q36cc_paged;   /* MINE_KVDEV or the paged KV: the store copies the host's rows, which the device holds alone */
 #endif
     return g_q36_ps.on && !kvdev && !g_q36_mtp.on && !m->vis_rows_n && !m->mpos && !m->rope_delta && !QWEN_GRAPH(m);
 }
 /* the store's budget, decided when the engine plans its RAM: a tier's host pool leaves it (ram_later),
  * and the pool then sizes the cache, so the cache's slots are not taken off here */
-static size_t q36_ps_plan(const Model *m) { q36_ps_open(0); q36_ps_on(m); return g_q36_ps.on ? g_q36_ps.budget : 0; }
+static size_t q36_ps_plan(const Model *m) { if (!g_q36_ps_model) g_q36_ps_model = (Model *)m; q36_ps_open(0); q36_ps_on(m); return g_q36_ps.on ? g_q36_ps.budget : 0; }
 /* whether a checkpoint needs more than rows by position: a recurrence, a ring */
 static int q36_ps_needs_state(const Model *m) {
     for (int i = 0; i < m->c.n_layers; i++) if (!m->c.is_attn[i] || (m->kv_ring && m->c.win_layer && m->c.win_layer[i])) return 1;
@@ -10178,17 +10298,16 @@ static int q36_ps_ring(const Model *m, int i) { return m->kv_ring && m->c.win_la
 /* the full layers' K and V rows, by position */
 static int q36_ps_parts(const Model *m, ColiPsPart *parts) {
     const Cfg *c = &m->c; int n = 0;
-    const size_t row = (size_t)c->k_head_dim * q36_kv_es();
+    const size_t rowk = q36_kv_bytes(0, c->k_head_dim), rowv = q36_kv_bytes(1, c->k_head_dim);
     for (int i = 0; i < c->n_layers; i++) {
         if (!c->is_attn[i] || q36_ps_ring(m, i) || !m->K[i] || !m->V[i]) continue;
         const int R = q36_kv_rows(m, i);
-        parts[n++] = (ColiPsPart){m->K[i], row, R, c->kv_heads, (size_t)R * row, 1};
-        parts[n++] = (ColiPsPart){m->V[i], row, R, c->kv_heads, (size_t)R * row, 1};
+        parts[n++] = (ColiPsPart){m->K[i], rowk, R, c->kv_heads, (size_t)R * rowk, 1};
+        parts[n++] = (ColiPsPart){m->V[i], rowv, R, c->kv_heads, (size_t)R * rowv, 1};
     }
     return n;
 }
-/* a checkpoint's state: the DeltaNet layers' (a pin's), every ring's rows and positions */
-typedef struct { Q36PinState *st; void **rk, **rv; int *ring_pos; int R, n_layers; } Q36PsState;
+/* a checkpoint's state (Q36PsState, above): the DeltaNet layers' (a pin's), every ring's rows and positions */
 static void q36_ps_state_free(void *v) {
     Q36PsState *x = (Q36PsState *)v;
     if (!x) return;
@@ -10242,7 +10361,9 @@ static int q36_ps_take(Model *m, const int *ids, int np, int held) {
     if (!coli_ps_layout(&g_q36_ps, parts, nparts)) { free(parts); return 0; }
     ColiPsHit h;
     int P = coli_ps_lookup(&g_q36_ps, ids, np, np - 1, q36_ps_needs_state(m), &h);
-    if (P <= held + coli_ps_min_gain(&g_q36_ps) || !coli_ps_parts_hold(parts, nparts, P)) { coli_ps_hit_free(&h); free(parts); return 0; }
+    if (P <= held + coli_ps_min_gain(&g_q36_ps) || !coli_ps_parts_hold(parts, nparts, P) || !coli_ps_load_ready(&g_q36_ps, &h)) {
+        coli_ps_hit_free(&h); free(parts); return 0;
+    }
     if (h.ck >= 0) {
         const Q36PsState *x = (const Q36PsState *)g_q36_ps.ck[h.ck].state;
         if (!x || x->R != m->kv_ring || x->n_layers != c->n_layers || (m->kv_ring && (!x->ring_pos || !m->ring_pos))) {
@@ -10286,6 +10407,7 @@ static int q36_ps_take(Model *m, const int *ids, int np, int held) {
     coli_ps_hit_free(&h);
     return P;
 }
+static int q36_sys_ready(const Model *m);
 /* where a prompt read from `from` keeps checkpoints (coli_ps_marks): where its messages start */
 static int q36_ps_marks(const Model *m, const int *ids, int np, int from, int *marks) {
     static int start_id = -2;
@@ -10295,10 +10417,311 @@ static int q36_ps_marks(const Model *m, const int *ids, int np, int from, int *m
         for (size_t o = 0; o < sizeof opens / sizeof *opens && start_id < 0; o++)
             for (int k = 0; k < g_nspecial && g_sp_str && start_id < 0; k++) if (!strcmp(g_sp_str[k], opens[o])) start_id = g_sp_id[k];
     }
-    if (start_id < 0 || !q36_ps_on(m)) return 0;
-    return coli_ps_marks(ids, np, from, g_q36_ps.B, &start_id, 1, marks);
+    if (start_id < 0) return 0;
+    /* the store off (no RAM to spare for it): the marks still, for the system prompt's copy on disk (q36_sys_put) */
+    if (!q36_ps_on(m) && !q36_sys_ready(m)) return 0;
+    return coli_ps_marks(ids, np, from, g_q36_ps.B > 0 ? g_q36_ps.B : 256, &start_id, 1, marks);
 }
 static void q36_ps_report(void) { coli_ps_report(&g_q36_ps); }
+
+/* ---- The system prompt's cache on disk, kept between runs ----
+ * An agent sends the same system prompt and tools at the start of every conversation, and every run
+ * of the engine read it again (7,432 tokens: 101 s on a GTX 1650 laptop). The store keeps a
+ * checkpoint where the first message after it starts (q36_ps_marks); when a prompt read from its
+ * first token reaches that checkpoint, its rows of every layer and its DeltaNet state go to one file
+ * in a fixed folder (COLI_SYS_CACHE_DIR, unset: <model>/prefix_ssd/system). A later prompt, in this
+ * run or any later one, that starts with those tokens has them put back from the file and is read
+ * from there. A file holds what it fits: the model's files (names, sizes, times), the cache's format
+ * and shape, and the tokens; any difference and it is not used (and is replaced). At most
+ * COLI_SYS_CACHE_MAX files (unset 4), the least recently used removed first, never past the drive's
+ * free space less 1 GiB. COLI_SYS_CACHE=0 off. */
+#define Q36_SYS_MAGIC "SCSYSKV1"
+#define Q36_SYS_MAX_ENTRIES 16
+typedef struct {
+    char magic[8];
+    uint64_t model_fp;          /* the model's files */
+    uint64_t layout_fp;         /* the cache's parts: rows, heads, bytes; its format */
+    int32_t P;                  /* tokens */
+    int32_t R;                  /* the rings' length (0 without) */
+    uint64_t tok_hash;
+    uint64_t rows_bytes;        /* the rows that follow the tokens */
+} Q36SysHdr;
+typedef struct { char path[4400]; Q36SysHdr h; int *tok; uint64_t used; } Q36SysEntry;
+static Q36SysEntry g_q36_sys[Q36_SYS_MAX_ENTRIES];
+static int g_q36_sys_n, g_q36_sys_init, g_q36_sys_on;
+static char g_q36_sys_dir[4300];
+static uint64_t g_q36_sys_model_fp, g_q36_sys_tick;
+
+static uint64_t q36_sys_fnv(uint64_t h, const void *p, size_t n) {
+    const unsigned char *b = (const unsigned char *)p;
+    for (size_t i = 0; i < n; i++) { h ^= b[i]; h *= 1099511628211ULL; }
+    return h;
+}
+/* the model's files at the folder's top: names, sizes, write times */
+static uint64_t q36_sys_model_fp(const char *dir) {
+    uint64_t h = 1469598103934665603ULL;
+#ifdef _WIN32
+    char pat[4300]; snprintf(pat, sizeof pat, "%s/*", dir);
+    WIN32_FIND_DATAA fd; HANDLE f = FindFirstFileA(pat, &fd);
+    if (f == INVALID_HANDLE_VALUE) return 0;
+    uint64_t acc = 0;   /* order-free: the listing's order is the file system's */
+    do {
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+        uint64_t e = q36_sys_fnv(1469598103934665603ULL, fd.cFileName, strlen(fd.cFileName));
+        e = q36_sys_fnv(e, &fd.nFileSizeHigh, 4); e = q36_sys_fnv(e, &fd.nFileSizeLow, 4);
+        e = q36_sys_fnv(e, &fd.ftLastWriteTime, sizeof fd.ftLastWriteTime);
+        acc += e * 0x9E3779B97F4A7C15ULL + (e >> 29);
+    } while (FindNextFileA(f, &fd));
+    FindClose(f);
+    return q36_sys_fnv(h, &acc, sizeof acc);
+#else
+    DIR *d = opendir(dir); if (!d) return 0;
+    uint64_t acc = 0; struct dirent *e;
+    while ((e = readdir(d))) {
+        char p[4400]; struct stat st;
+        snprintf(p, sizeof p, "%s/%s", dir, e->d_name);
+        if (stat(p, &st) != 0 || !S_ISREG(st.st_mode)) continue;
+        uint64_t x = q36_sys_fnv(1469598103934665603ULL, e->d_name, strlen(e->d_name));
+        int64_t sz = (int64_t)st.st_size, mt = (int64_t)st.st_mtime;
+        x = q36_sys_fnv(x, &sz, sizeof sz); x = q36_sys_fnv(x, &mt, sizeof mt);
+        acc += x * 0x9E3779B97F4A7C15ULL + (x >> 29);
+    }
+    closedir(d);
+    return q36_sys_fnv(h, &acc, sizeof acc);
+#endif
+}
+/* the cache's shape as the parts lay it, its format and the DeltaNet state's size */
+static uint64_t q36_sys_layout_fp(const Model *m, const ColiPsPart *parts, int nparts) {
+    const Cfg *c = &m->c;
+    uint64_t h = 1469598103934665603ULL;
+    int32_t v[10] = { c->n_layers, c->kv_heads, c->k_head_dim, q36_kvq(), q36_kv16(), (int32_t)q36_kv_es(),
+                      c->dn_conv_dim, c->dn_convk, (int32_t)q36_rec_cells(c), nparts };
+    h = q36_sys_fnv(h, v, sizeof v);
+    for (int p = 0; p < nparts; p++) {
+        int64_t w[3] = { (int64_t)parts[p].row, parts[p].heads, coli_ps_per(&parts[p]) };
+        h = q36_sys_fnv(h, w, sizeof w);
+    }
+    return h;
+}
+static void q36_sys_entry_free(Q36SysEntry *e) { free(e->tok); memset(e, 0, sizeof *e); }
+static int q36_sys_read_head(const char *path, Q36SysEntry *e) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return 0;
+    int ok = fread(&e->h, sizeof e->h, 1, f) == 1 && !memcmp(e->h.magic, Q36_SYS_MAGIC, 8) && e->h.P > 0 && e->h.P < (1 << 24) &&
+             (e->tok = (int *)malloc((size_t)e->h.P * sizeof(int))) && fread(e->tok, sizeof(int), (size_t)e->h.P, f) == (size_t)e->h.P &&
+             q36_sys_fnv(1469598103934665603ULL, e->tok, (size_t)e->h.P * sizeof(int)) == e->h.tok_hash;
+    fclose(f);
+    if (!ok) { free(e->tok); e->tok = NULL; return 0; }
+    snprintf(e->path, sizeof e->path, "%s", path);
+    return 1;
+}
+/* the folder's files read (their heads and tokens): another model's, or a broken one, removed */
+static void q36_sys_open(void) {
+    if (g_q36_sys_init) return;
+    g_q36_sys_init = 1;
+    const char *e = getenv("COLI_SYS_CACHE"), *d = getenv("COLI_SYS_CACHE_DIR");
+    if ((e && *e == '0') || !g_q36_model_dir[0]) return;
+    if (d && *d) snprintf(g_q36_sys_dir, sizeof g_q36_sys_dir, "%s", d);
+    else {
+        char up[4200]; snprintf(up, sizeof up, "%s/prefix_ssd", g_q36_model_dir);   /* the model folder is under 4096 */
+        snprintf(g_q36_sys_dir, sizeof g_q36_sys_dir, "%s/system", up);
+#ifdef _WIN32
+        _mkdir(up);
+#else
+        mkdir(up, 0755);
+#endif
+    }
+#ifdef _WIN32
+    _mkdir(g_q36_sys_dir);
+#else
+    mkdir(g_q36_sys_dir, 0755);
+#endif
+    g_q36_sys_model_fp = q36_sys_model_fp(g_q36_model_dir);
+    if (!g_q36_sys_model_fp) return;
+    g_q36_sys_on = 1;
+    static char found[Q36_SYS_MAX_ENTRIES * 2][4400]; int nf = 0;
+#ifdef _WIN32
+    char pat[4300]; snprintf(pat, sizeof pat, "%s/sys_*.kv", g_q36_sys_dir);
+    WIN32_FIND_DATAA fd; HANDLE h = FindFirstFileA(pat, &fd);
+    if (h != INVALID_HANDLE_VALUE) {
+        do { if (nf < Q36_SYS_MAX_ENTRIES * 2) snprintf(found[nf++], sizeof found[0], "%s/%s", g_q36_sys_dir, fd.cFileName); } while (FindNextFileA(h, &fd));
+        FindClose(h);
+    }
+#else
+    DIR *dd = opendir(g_q36_sys_dir); struct dirent *de;
+    while (dd && (de = readdir(dd)))
+        if (!strncmp(de->d_name, "sys_", 4) && strstr(de->d_name, ".kv") && nf < Q36_SYS_MAX_ENTRIES * 2)
+            snprintf(found[nf++], sizeof found[0], "%s/%s", g_q36_sys_dir, de->d_name);
+    if (dd) closedir(dd);
+#endif
+    for (int i = 0; i < nf; i++) {
+        Q36SysEntry x; memset(&x, 0, sizeof x);
+        if (g_q36_sys_n < Q36_SYS_MAX_ENTRIES && q36_sys_read_head(found[i], &x) && x.h.model_fp == g_q36_sys_model_fp) {
+            x.used = ++g_q36_sys_tick; g_q36_sys[g_q36_sys_n++] = x;
+        } else { free(x.tok); remove(found[i]); }   /* another model's (or version's): it cannot serve */
+    }
+    fprintf(stderr, "[SYSCACHE] system prompts kept on disk in %s: %d found (COLI_SYS_CACHE=0 off)\n", g_q36_sys_dir, g_q36_sys_n);
+}
+static int q36_sys_parts_ok(const ColiPsPart *parts, int nparts) {
+    for (int p = 0; p < nparts; p++) if (coli_ps_per(&parts[p]) != 1) return 0;   /* a compressed cache: rows by groups */
+    return nparts > 0;
+}
+/* A prompt that starts with a system prompt on disk, past `held` positions: its rows and state put
+ * back (as q36_ps_take does with the store's). The positions now held; 0 when nothing. */
+/* whether the system prompt can be kept on disk: the cache on, and the rows on the host as the store takes them */
+static int q36_sys_ready(const Model *m) {
+    q36_sys_open();
+    int kvdev = 0;
+#ifdef COLI_CUDA
+    kvdev = mine_kvdev_env() || g_q36cc_paged;   /* the paged KV too (q36cc_paged_new_request ends it first on a new conversation) */
+#endif
+    return g_q36_sys_on && !kvdev && !g_q36_mtp.on && !m->vis_rows_n && !m->mpos && !m->rope_delta && !QWEN_GRAPH(m);
+}
+static void q36_sys_why(const char *why) {   /* once a run: why a system prompt was not kept */
+    static int said = 0;
+    if (!said) { said = 1; fprintf(stderr, "[SYSCACHE] system prompt not kept: %s\n", why); fflush(stderr); }
+}
+static int q36_sys_take(Model *m, const int *ids, int np, int held) {
+    q36_sys_open();
+    if (!g_q36_sys_on || !g_q36_sys_n) return 0;
+    const Cfg *c = &m->c;
+    int best = -1;
+    for (int i = 0; i < g_q36_sys_n; i++) {
+        const Q36SysEntry *e = &g_q36_sys[i];
+        if (e->h.P >= np || e->h.P <= held + 64 || (best >= 0 && e->h.P <= g_q36_sys[best].h.P)) continue;
+        if (!memcmp(e->tok, ids, (size_t)e->h.P * sizeof(int))) best = i;
+    }
+    if (best < 0) return 0;
+    Q36SysEntry *e = &g_q36_sys[best];
+    ColiPsPart *parts = (ColiPsPart *)malloc((size_t)2 * c->n_layers * sizeof *parts);
+    if (!parts) return 0;
+    const int nparts = q36_ps_parts(m, parts);
+    const int P = e->h.P;
+    if (!q36_sys_parts_ok(parts, nparts) || !coli_ps_parts_hold(parts, nparts, P) ||
+        q36_sys_layout_fp(m, parts, nparts) != e->h.layout_fp || e->h.R != m->kv_ring) { free(parts); return 0; }
+    const double t0 = tm_now();
+    FILE *f = fopen(e->path, "rb");
+    const int CH = 256;
+    char *buf = f ? (char *)malloc(coli_ps_span(parts, nparts, CH)) : NULL;
+    int ok = f && buf && fseek(f, (long)(sizeof e->h + (size_t)P * sizeof(int)), SEEK_SET) == 0;
+    /* the rows straight into the cache, a chunk at a time; a short read leaves the slot's record
+     * cleared below, so nothing half-read is ever taken as held */
+    for (int t = 0; ok && t < P; t += CH) {
+        const int n = P - t < CH ? P - t : CH;
+        const size_t sz = coli_ps_span(parts, nparts, n);
+        ok = fread(buf, 1, sz, f) == sz;
+        if (ok) coli_ps_rows(parts, nparts, t, n, buf, 0);
+    }
+    Q36PsState *x = ok ? (Q36PsState *)q36_ps_state_read(m, f, 0) : NULL;
+    if (f) fclose(f);
+    free(buf); free(parts);
+    if (!x || x->R != m->kv_ring || (m->kv_ring && (!x->ring_pos || !m->ring_pos))) {
+        if (x) q36_ps_state_free(x);
+        /* the rows may be half written: the slot holds nothing it can trust */
+        m->kv_len = 0; kv_prefix_clear(&m->kvp);
+#ifdef COLI_VULKAN
+        q36c_rollback(m, -1, 0);
+#endif
+#ifdef COLI_CUDA
+        q36cc_rollback(m, -1, 0);
+#endif
+        fprintf(stderr, "[SYSCACHE] %s could not be read: removed, the prompt is read\n", e->path);
+        remove(e->path); q36_sys_entry_free(e); *e = g_q36_sys[--g_q36_sys_n]; memset(&g_q36_sys[g_q36_sys_n], 0, sizeof *e);
+        return -1;
+    }
+    q36_pin_state_put(m, x->st);
+    if (x->ring_pos) {
+        const size_t rb = (size_t)c->kv_heads * m->kv_ring * c->k_head_dim * q36_kv_es();
+        for (int i = 0; i < c->n_layers; i++)
+            if (c->is_attn[i] && q36_ps_ring(m, i) && x->rk[i]) { memcpy(m->K[i], x->rk[i], rb); memcpy(m->V[i], x->rv[i], rb); }
+        memcpy(m->ring_pos, x->ring_pos, (size_t)m->kv_ring * sizeof(int));
+    }
+    q36_ps_state_free(x);
+    m->kv_len = P;
+    kv_prefix_clear(&m->kvp);
+    kv_prefix_record(&m->kvp, ids, 0, P);
+#ifdef COLI_VULKAN
+    q36c_rollback(m, -1, 0);
+#endif
+#ifdef COLI_CUDA
+    q36cc_rollback(m, -1, 0);
+#endif
+    e->used = ++g_q36_sys_tick;
+    fprintf(stderr, "[SYSCACHE] %d of %d prompt tokens (the system prompt) from disk in %.0f ms\n", P, np, tm_now() - t0);
+    fflush(stderr);
+    return P;
+}
+/* ids[0, P), a system prompt the Model holds now read from its first token, to a file (once) */
+static void q36_sys_put(Model *m, const int *ids, int P) {
+    q36_sys_open();
+    if (!g_q36_sys_on) return;
+    if (P < 64) { q36_sys_why("shorter than 64 tokens"); return; }
+    if (m->kvp.tainted || m->kv_len != P) { q36_sys_why("the cache's rows are not the prompt's (tainted or another length)"); return; }
+    const uint64_t th = q36_sys_fnv(1469598103934665603ULL, ids, (size_t)P * sizeof(int));
+    for (int i = 0; i < g_q36_sys_n; i++)
+        if (g_q36_sys[i].h.P == P && g_q36_sys[i].h.tok_hash == th && !memcmp(g_q36_sys[i].tok, ids, (size_t)P * sizeof(int))) {
+            g_q36_sys[i].used = ++g_q36_sys_tick; return;   /* kept already */
+        }
+    const Cfg *c = &m->c;
+    ColiPsPart *parts = (ColiPsPart *)malloc((size_t)2 * c->n_layers * sizeof *parts);
+    if (!parts) return;
+    const int nparts = q36_ps_parts(m, parts);
+    if (!q36_sys_parts_ok(parts, nparts) || !coli_ps_parts_hold(parts, nparts, P)) {
+        q36_sys_why(!q36_sys_parts_ok(parts, nparts) ? "a compressed KV cache (rows by groups)" : "the KV rows are not on the host");
+        free(parts); return;
+    }
+    size_t sb = 0;
+    Q36PsState *x = q36_ps_state_save(m, &sb);   /* the devices' newest state to the host first */
+    if (!x) { free(parts); return; }
+    const size_t rows = coli_ps_span(parts, nparts, P);
+    const double free_mb = coli_ps_disk_free_mb(g_q36_sys_dir);
+    const char *mx = getenv("COLI_SYS_CACHE_MAX");
+    int maxn = mx && atoi(mx) > 0 ? atoi(mx) : 4;
+    if (maxn > Q36_SYS_MAX_ENTRIES) maxn = Q36_SYS_MAX_ENTRIES;
+    /* room: the least recently used go, past the count or the drive's free space less 1 GiB */
+    double have = free_mb;
+    while (g_q36_sys_n && (g_q36_sys_n >= maxn || (have >= 0 && have - (rows + sb) / 1048576.0 < 1024.0))) {
+        int lru = 0;
+        for (int i = 1; i < g_q36_sys_n; i++) if (g_q36_sys[i].used < g_q36_sys[lru].used) lru = i;
+        if (have >= 0) have += (sizeof(Q36SysHdr) + (double)g_q36_sys[lru].h.P * sizeof(int) + g_q36_sys[lru].h.rows_bytes) / 1048576.0;
+        remove(g_q36_sys[lru].path); q36_sys_entry_free(&g_q36_sys[lru]);
+        g_q36_sys[lru] = g_q36_sys[--g_q36_sys_n]; memset(&g_q36_sys[g_q36_sys_n], 0, sizeof g_q36_sys[0]);
+    }
+    if (have >= 0 && have - (rows + sb) / 1048576.0 < 1024.0) {
+        fprintf(stderr, "[SYSCACHE] not kept: %.0f MiB free on the drive, %.0f MiB needed and 1 GiB left\n", have, (rows + sb) / 1048576.0);
+        q36_ps_state_free(x); free(parts); return;
+    }
+    Q36SysEntry e; memset(&e, 0, sizeof e);
+    memcpy(e.h.magic, Q36_SYS_MAGIC, 8);
+    e.h.model_fp = g_q36_sys_model_fp; e.h.layout_fp = q36_sys_layout_fp(m, parts, nparts);
+    e.h.P = P; e.h.R = m->kv_ring; e.h.tok_hash = th; e.h.rows_bytes = rows;
+    snprintf(e.path, sizeof e.path, "%s/sys_%016llx_%d.kv", g_q36_sys_dir, (unsigned long long)th, P);
+    char tmp[4420]; snprintf(tmp, sizeof tmp, "%s.part", e.path);
+    const double t0 = tm_now();
+    FILE *f = fopen(tmp, "wb");
+    const int CH = 256;
+    char *buf = f ? (char *)malloc(coli_ps_span(parts, nparts, CH)) : NULL;
+    int ok = f && buf && fwrite(&e.h, sizeof e.h, 1, f) == 1 && fwrite(ids, sizeof(int), (size_t)P, f) == (size_t)P;
+    for (int t = 0; ok && t < P; t += CH) {
+        const int n = P - t < CH ? P - t : CH;
+        const size_t sz = coli_ps_span(parts, nparts, n);
+        coli_ps_rows(parts, nparts, t, n, buf, 1);
+        ok = fwrite(buf, 1, sz, f) == sz;
+    }
+    ok = ok && q36_ps_state_write(m, f, x);
+    if (f) ok = (fclose(f) == 0) && ok;
+    free(buf); free(parts); q36_ps_state_free(x);
+    remove(e.path);
+    if (!ok || rename(tmp, e.path) != 0) { remove(tmp); fprintf(stderr, "[SYSCACHE] could not write %s\n", e.path); return; }
+    e.tok = (int *)malloc((size_t)P * sizeof(int));
+    if (!e.tok) return;
+    memcpy(e.tok, ids, (size_t)P * sizeof(int));
+    e.used = ++g_q36_sys_tick;
+    g_q36_sys[g_q36_sys_n++] = e;
+    fprintf(stderr, "[SYSCACHE] system prompt kept on disk: %d tokens, %.0f MiB, %.0f ms (%s)\n",
+            P, (rows + sb) / 1048576.0, tm_now() - t0, e.path);
+    fflush(stderr);
+}
 
 /* The prompt-end snapshot (#2589), qwen38's g_q38_prefix in qwen36's terms: the DeltaNet
  * state, the ids and the first token's logits as the last prompt read to its end left them.
@@ -10407,6 +10830,36 @@ static int q36_pes_after_abort(Model *m, int pos_base, int S) {
 /* Allocate (once) or reuse the KV cache across requests. Grows only when a
  * longer context is needed; never shrinks. Frees the previous buffers on
  * growth so the server doesn't leak KV memory across requests. */
+/* Q36_KV=k8v4 or unset: 8-bit keys and 4-bit values (kv_k8v4.h), where the CPU attention is the
+ * only reader of the cache's rows; float16 (Q36_KV=f16) where another part reads them itself:
+ * the CUDA and Vulkan chains, Metal, a sliding-window ring, several KV slots, the MTP head.
+ * Decided once, before the first cache is allocated, and said with its reason. */
+static void q36_kvq_decide(Model *m) {
+    if (g_q36_kvq >= 0) return;
+    const Cfg *c = &m->c;
+    const char *e = getenv("Q36_KV");
+    g_q36_kvq = 0;
+    /* unset: k8v4, unless a float32 reference already asked for float32 (main) */
+    if (!((!e || !*e) ? q36_kv16() : !strcmp(e, "k8v4"))) return;
+    const char *why = NULL;
+    const int kvd = c->k_head_dim;
+    if (kvd % KVQ_BLK || (kvd & (kvd - 1)) || kvd > KVQ_MAXD || kvd != c->head_dim || c->q_heads / c->kv_heads > 16)
+        why = "this model's head shape";
+    for (int i = 0; !why && i < c->n_layers; i++) if (c->is_attn[i] && c->win_layer && c->win_layer[i]) why = "sliding-window layers";
+    if (!why && g_q36_mux_slots > 1) why = "KV_SLOTS above 1";
+    if (!why && getenv("Q36_MTP") && !strcmp(getenv("Q36_MTP"), "1")) why = "the MTP head";
+#ifdef COLI_CUDA
+    if (!why && g_cuda_chain) why = "the CUDA chain";
+#endif
+#ifdef COLI_VULKAN
+    if (!why && g_vk_chain) why = "the Vulkan chain";
+#endif
+#ifdef COLI_METAL
+    if (!why) why = "Metal";
+#endif
+    if (why) { fprintf(stderr, "[qwen36] KV cache: k8v4 is CPU-only for now; float16 with %s\n", why); return; }
+    g_q36_kvq = 1;
+}
 static void ensure_kv(Model *m){
     Cfg *c = &m->c;
 #ifdef QWEN36_METAL_GRAPH
@@ -10420,6 +10873,7 @@ static void ensure_kv(Model *m){
         return;
     }
 #endif
+    q36_kvq_decide(m);
     if (m->kv_cap >= m->max_t && m->K) {
         /* max_t is the ROW STRIDE of the KV cache, not just a capacity: a row
          * lives at (head*max_t + position)*head_dim. Callers set it per request
@@ -10460,7 +10914,7 @@ static void ensure_kv(Model *m){
         const int top = qwen36_max_ctx(), R = q36_ring_for(c, top);
         double b = 0;
         for (int i = 0; i < c->n_layers; i++)
-            if (c->is_attn[i]) b += 2.0 * c->kv_heads * c->k_head_dim * (double)q36_kv_es() * (R && c->win_layer && c->win_layer[i] ? R : top);
+            if (c->is_attn[i]) b += (double)c->kv_heads * (q36_kv_bytes(0, c->k_head_dim) + q36_kv_bytes(1, c->k_head_dim)) * (R && c->win_layer && c->win_layer[i] ? R : top);
         if (coli_kv_plan_host(b, compat_mem_available_gb() * 1e9)) m->max_t = top;
     }
 #ifdef COLI_CUDA
@@ -10515,16 +10969,16 @@ static void ensure_kv(Model *m){
                 continue;
             }
             int rows = win ? ring : m->max_t;
-            m->K[i] = malloc((size_t)c->kv_heads * rows * kvd * es);
-            m->V[i] = malloc((size_t)c->kv_heads * rows * kvd * es);
+            m->K[i] = malloc((size_t)c->kv_heads * q36_kv_bytes(0, (int64_t)rows * kvd));
+            m->V[i] = malloc((size_t)c->kv_heads * q36_kv_bytes(1, (int64_t)rows * kvd));
             if (!m->K[i] || !m->V[i]) { fprintf(stderr, "OOM KV cache, layer %d\n", i); exit(1); }
             if (!parallel_copy && copy_keep > 0 && oldK && oldK[i] && oldV[i]) {
                 int ostride = old_ring && c->win_layer && c->win_layer[i] ? old_ring : old_stride;
                 for (int h = 0; h < c->kv_heads; h++) {
-                    memcpy(q36_kv_ptr(m->K[i], (int64_t)h*rows*kvd),
-                           q36_kv_ptr(oldK[i], (int64_t)h*ostride*kvd), (size_t)copy_keep*kvd*es);
-                    memcpy(q36_kv_ptr(m->V[i], (int64_t)h*rows*kvd),
-                           q36_kv_ptr(oldV[i], (int64_t)h*ostride*kvd), (size_t)copy_keep*kvd*es);
+                    memcpy(q36_kv_ptrw(m->K[i], (int64_t)h*rows*kvd, 0),
+                           q36_kv_ptrw(oldK[i], (int64_t)h*ostride*kvd, 0), q36_kv_bytes(0, (int64_t)copy_keep*kvd));
+                    memcpy(q36_kv_ptrw(m->V[i], (int64_t)h*rows*kvd, 1),
+                           q36_kv_ptrw(oldV[i], (int64_t)h*ostride*kvd, 1), q36_kv_bytes(1, (int64_t)copy_keep*kvd));
                 }
             }
         } else { m->K[i] = NULL; m->V[i] = NULL; }
@@ -10538,10 +10992,10 @@ static void ensure_kv(Model *m){
                 int win = ring && c->win_layer && c->win_layer[i];
                 int rows = win ? ring : m->max_t;
                 int ostride = old_ring && c->win_layer && c->win_layer[i] ? old_ring : old_stride;
-                memcpy(q36_kv_ptr(m->K[i], (int64_t)h*rows*kvd),
-                       q36_kv_ptr(oldK[i], (int64_t)h*ostride*kvd), (size_t)copy_keep*kvd*es);
-                memcpy(q36_kv_ptr(m->V[i], (int64_t)h*rows*kvd),
-                       q36_kv_ptr(oldV[i], (int64_t)h*ostride*kvd), (size_t)copy_keep*kvd*es);
+                memcpy(q36_kv_ptrw(m->K[i], (int64_t)h*rows*kvd, 0),
+                       q36_kv_ptrw(oldK[i], (int64_t)h*ostride*kvd, 0), q36_kv_bytes(0, (int64_t)copy_keep*kvd));
+                memcpy(q36_kv_ptrw(m->V[i], (int64_t)h*rows*kvd, 1),
+                       q36_kv_ptrw(oldV[i], (int64_t)h*ostride*kvd, 1), q36_kv_bytes(1, (int64_t)copy_keep*kvd));
             }
         }
     }
@@ -10557,9 +11011,11 @@ static void ensure_kv(Model *m){
     if (!oldK) {   /* the first cache: its numbers, said once */
         double gib = 0;
         for (int i = 0; i < c->n_layers; i++)
-            if (c->is_attn[i]) gib += 2.0 * c->kv_heads * q36_kv_rows(m, i) * c->k_head_dim * (double)es / 1073741824.0;
-        fprintf(stderr, "[qwen36] KV cache: %s, %.2f GiB at %d positions%s\n", q36_kv16() ? "float16" : "float32", gib, m->max_t,
-                q36_kv16() ? " (half of float32; Q36_KV=f32 keeps float32)" : "");
+            if (c->is_attn[i]) gib += (double)c->kv_heads * (q36_kv_bytes(0, (int64_t)q36_kv_rows(m, i) * c->k_head_dim) +
+                                                             q36_kv_bytes(1, (int64_t)q36_kv_rows(m, i) * c->k_head_dim)) / 1073741824.0;
+        fprintf(stderr, "[qwen36] KV cache: %s, %.2f GiB at %d positions%s\n",
+                q36_kvq() ? "k8v4 (8-bit keys, 4-bit values, rotated)" : q36_kv16() ? "float16" : "float32", gib, m->max_t,
+                q36_kvq() ? " (Q36_KV=f16 keeps float16)" : q36_kv16() ? " (half of float32; Q36_KV=f32 keeps float32)" : "");
     }
     if (oldK){
         for (int i = 0; i < c->n_layers; i++){ if (oldK[i]) free(oldK[i]); if (oldV[i]) free(oldV[i]); }
@@ -11831,6 +12287,9 @@ static int q36_serve_start(Model *m, ServeReq *q, int **ids_out, int *np_out, fl
      * because "it did not get faster" is otherwise indistinguishable from
      * "reuse is not wired up". */
     int reuse = kv_prefix_off() ? 0 : kv_prefix_reuse(&m->kvp, ids, np);
+#ifdef COLI_CUDA
+    if (!reuse) q36cc_paged_new_request(m);   /* mine: a paged KV not continued: exact again, before any restore reads the host's rows */
+#endif
     /* the sliding layers' rings must still hold the window before the first fresh token */
     if (reuse && !q36_ring_holds(m->ring_pos, m->kv_ring, reuse - m->c.window + 1, reuse)) reuse = 0;
     /* Attention alone resumes where the prompt leaves the held state: a client that starts
@@ -11885,6 +12344,10 @@ static int q36_serve_start(Model *m, ServeReq *q, int **ids_out, int *np_out, fl
     if (q->logprobs == 0 && !pes_logit) {
         int got = q36_ps_take(m, ids, np, reuse > rewind ? reuse : rewind);
         if (got) { reuse = got; rewind = 0; g_pin_use_logit = 0; }
+        /* the system prompt kept on disk by this run or an earlier one (q36_sys_put) */
+        int sys = q36_sys_take(m, ids, np, reuse > rewind ? reuse : rewind);
+        if (sys > 0) { reuse = sys; rewind = 0; g_pin_use_logit = 0; }
+        else if (sys < 0) { reuse = 0; rewind = 0; g_pin_use_logit = 0; }   /* a file that failed half way: the cache is cleared */
     }
     g_echo_k = q->logprobs; g_echo_id = q->id;
 #ifdef QWEN36_METAL_GRAPH
@@ -11957,9 +12420,14 @@ static int q36_serve_start(Model *m, ServeReq *q, int **ids_out, int *np_out, fl
      * only once the whole prompt was read). With several conversations
      * (serve_mux) the checks hold the other conversations' frames for serve_mux,
      * which reads them in their order after the prompt (q36_mux_control). */
+    /* A packed container (qq_active) is interruptible too: the control is polled between layers, once a
+     * layer's experts are done, and q36_prefill_abort drops the half-read prompt; the store is only a cache
+     * of experts, with nothing half-done in it there. Without this a cancel (a client that stops, a queued
+     * message sent now) waited for the whole prompt: 30-50 s on a 4 GB card. COLI_QQ_INTERRUPT=0: as before. */
+    const char *qq_int = getenv("COLI_QQ_INTERRUPT");
     int interruptible = q->logprobs == 0
                        && !getenv("DUMP_LAYERS") && !m->vis_rows
-                       && !qq_active();
+                       && (!qq_active() || !(qq_int && qq_int[0] == '0'));
     /* The Metal graph is given the control too and does not poll it: a control
      * that arrives during its prompt is taken below, once the prompt is read. */
     Q36StepControl control = {serve_prefill_poll, q->id, Q36_CONTROL_NONE};
@@ -11972,10 +12440,15 @@ static int q36_serve_start(Model *m, ServeReq *q, int **ids_out, int *np_out, fl
     } else if (!prefill_control) {
         /* read in pieces where the prompt's messages start, the state there kept for later requests */
         int marks[2], nm = q->logprobs == 0 ? q36_ps_marks(m, ids, np, reuse, marks) : 0, at = reuse;
+        g_q36_prog.id = q->id; g_q36_prog.base = reuse; g_q36_prog.total = np - reuse; g_q36_prog.last = 0;
         for (int k = 0; k < nm && !prefill_control; k++) {
             free(step_ex_control(m, ids + at, marks[k] - at, at, 1, interruptible ? &control : NULL));
             prefill_control = control.result;
-            if (!prefill_control) { q36_ps_save(m, ids, marks[k], 1); at = marks[k]; }
+            if (!prefill_control) {
+                q36_ps_save(m, ids, marks[k], 1);
+                if (at == 0) q36_sys_put(m, ids, marks[k]);   /* read from its first token: the system prompt, kept on disk */
+                at = marks[k];
+            }
         }
         if (!prefill_control) {
             lo = step_ex_control(m, ids + at, np - at, at, 1,
@@ -11983,6 +12456,7 @@ static int q36_serve_start(Model *m, ServeReq *q, int **ids_out, int *np_out, fl
             prefill_control = control.result;
         }
     }
+    g_q36_prog.id = NULL;   /* the prompt is read (or stopped): no more progress lines */
     /* Also honor a control arriving during the final projection before DATA.
      * In that case the fully completed prefix is still safe to reuse. */
     if(!prefill_control) prefill_control = serve_control_pending(q->id);
@@ -12106,7 +12580,11 @@ static void serve_one_turn(Model *m, ServeReq *q){
                (unsigned long long)forwards);   /* contati, non dedotti: l'ultimo token non ne fa uno */
         fflush(stdout);
     }
-    mine_cap_report(stderr); mine_zgpu_turn_report(stderr); mine_crude_turn_report(stderr); mine_pfg_report(stderr); fflush(stderr);   /* mine: the cache's size so far, before DONE so a client reading DONE has it */
+    mine_cap_report(stderr); mine_zgpu_turn_report(stderr); mine_crude_turn_report(stderr); mine_pfg_report(stderr);
+#ifdef COLI_CUDA
+    q36cc_prof_report(stderr);
+#endif
+    fflush(stderr);   /* mine: the cache's size so far, before DONE so a client reading DONE has it */
     printf("DONE %s STAT %d %.3f %.1f %.2f %d %d\n",q->id,gen,
            dt>0?gen/dt:0.0,q36_turn_hit(m,&clk),rss_gb(),np,limited);
     fflush(stdout);
@@ -13143,7 +13621,7 @@ static void vk_release(void *ctx, void *h) { (void)ctx; slot_release((Slot *)h);
  * before them took their room and the KV cache's allocation failed). */
 static size_t q36_kv_later(Model *m) {
     Cfg *c = &m->c; int ctx = qwen36_max_ctx(), R = q36_ring_for(c, ctx);
-    size_t row = (size_t)c->kv_heads * c->k_head_dim * 2 * q36_kv_es(), b = 0;
+    size_t row = (size_t)c->kv_heads * (q36_kv_bytes(0, c->k_head_dim) + q36_kv_bytes(1, c->k_head_dim)), b = 0;
     for (int i = 0; i < c->n_layers; i++)
         if (c->is_attn[i]) b += row * (size_t)(R && c->win_layer && c->win_layer[i] ? R : ctx);
     int thr = 1;
@@ -13282,6 +13760,7 @@ int main(int argc, char **argv) {
     const char *snap = getenv("SNAP");
     if (!snap || !*snap) snap = getenv("COLI_MODEL");   /* the launcher's name for it, as colibri.c takes it */
     if (!snap || !*snap) { coli_print_launcher_help("Qwen3.6", "SNAP=<model directory> ./qwen36 ..."); return 1; }
+    snprintf(g_q36_model_dir, sizeof g_q36_model_dir, "%s", snap);   /* the prompt store's SSD tier goes beside the model */
     static char gguf_path[4096], mmproj_path[4096], mtp_path[4096]; int gguf_dir = 0;
     {   /* a model directory made by tools/gguf_import.py: gguf.json names the file */
         char gj[4096]; snprintf(gj, sizeof gj, "%s/gguf.json", snap);
@@ -13458,7 +13937,7 @@ int main(int argc, char **argv) {
     char *buf=NULL, *arena=NULL;
     /* serve mode gets its prompts over the wire: skip the argv prompt file
      * entirely, or the default "ref.json" kills the engine before serve_loop
-     * is ever reached — which is exactly how `coli` launches it (SERVE=1, no
+     * is ever reached â€” which is exactly how `coli` launches it (SERVE=1, no
      * prompt argument). */
     int serve_mode = getenv("SERVE") && getenv("SERVE")[0]=='1';
     if (serve_mode) {   /* KV_SLOTS: how many conversations the serve decodes at once */
@@ -14088,7 +14567,7 @@ int main(int argc, char **argv) {
     free(buf); free(arena);
     /* Oracle mode is a gate, not a report: a mismatch must fail the caller.
      * inkling.c does the same (`return (match == ngen) ? 0 : 1;`) and its CI
-     * job relies on it — without this, tools/make_qwen36_oracle.py could be
+     * job relies on it â€” without this, tools/make_qwen36_oracle.py could be
      * wired into a workflow that stays green through any regression. */
     if (is_ref) return ref_match == n_new ? 0 : 1;
     return 0;
@@ -14297,8 +14776,9 @@ static int qwen36_segment_session_create(
                                       options->context_tokens, &cells) ||
                 coli_segment_size_mul(cells, (size_t)config->k_head_dim,
                                       &cells)) goto oom;
-            session->K[layer] = calloc(cells, q36_kv_es());
-            session->V[layer] = calloc(cells, q36_kv_es());
+            if (g_q36_kvq < 0) g_q36_kvq = 0;   /* a segment session keeps float16 unless the cache was decided before */
+            session->K[layer] = calloc(q36_kv_bytes(0, (int64_t)cells), 1);
+            session->V[layer] = calloc(q36_kv_bytes(1, (int64_t)cells), 1);
             if (!session->K[layer] || !session->V[layer]) goto oom;
         } else {
             if (coli_segment_size_mul((size_t)config->dn_vheads,
@@ -14390,15 +14870,14 @@ static int qwen36_segment_spans(
     for (uint32_t layer = session->engine->layer_begin;
          layer < session->engine->layer_end; layer++) {
         if (config->is_attn[layer]) {
-            size_t row_bytes = (size_t)position * config->k_head_dim *
-                               q36_kv_es();
             size_t stride = (size_t)session->context_tokens *
                             config->k_head_dim;
             for (int kv = 0; kv < 2; kv++) {
                 void *state = kv ? session->V[layer] : session->K[layer];
+                size_t row_bytes = q36_kv_bytes(kv, (int64_t)position * config->k_head_dim);
                 for (int head = 0; head < config->kv_heads; head++)
                     spans[count++] = (ColiSegmentStateSpan){
-                        q36_kv_ptr(state, (int64_t)(head * stride)), row_bytes};
+                        q36_kv_ptrw(state, (int64_t)(head * stride), kv), row_bytes};
             }
         } else {
             size_t rec_cells, conv_cells;

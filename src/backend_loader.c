@@ -107,6 +107,8 @@ typedef int            (*fn_dn_step)(ColiCudaDn *d, ColiCudaTensor *proj, ColiCu
 typedef int            (*fn_tensor_overwrite)(ColiCudaTensor *tensor, const void *weights, const float *scales);
 typedef int            (*fn_host_register)(void *p, size_t bytes);
 typedef void           (*fn_host_unregister)(void *p);
+typedef int            (*fn_pfgx_upload)(ColiCudaTensor **tensor, void *dev, size_t cap, const void *weights, int fmt, int I, int O, int device);
+typedef int            (*fn_pfgx_slot)(int device, int slot);
 typedef int            (*fn_planar_rows)(int device, int D, int I);
 typedef int            (*fn_host_register_mapped)(void *p, size_t bytes);   /* mine: MINE_ZGPU */
 typedef int            (*fn_tensor_host_view)(ColiCudaTensor **t, const void *host, int fmt, int I, int O, int device);
@@ -219,6 +221,7 @@ static struct {
     fn_crude_init crude_init; fn_crude_upload crude_upload; fn_crude_issue crude_issue; fn_crude_take crude_take; fn_crude_put crude_put;   /* optional (mine): MINE_CRUDE */
     fn_block_elems block_elems;   /* optional: a GGUF's block formats on the device */
     fn_tensor_upload_at tensor_upload_at;   /* optional: a block-format tensor in an arena's slot */
+    fn_pfgx_upload pfgx_upload; fn_pfgx_slot pfgx_mark, pfgx_gate, pfgx_release, pfgx_sent;   /* optional (mine): MINE_PFG overlap */
     fn_chain_ops chain_ops;                 /* optional: the dense chain (cuda_chain.h); NULL = none */
     fn_tier_ops tier_ops;                   /* optional: the routed-expert tier (cu_tier_ops.h); NULL = none */
     fn_ink_ops ink_ops;                     /* optional: inkling's bf16 matrices (backend_cuda_ink.h); NULL = none */
@@ -1498,6 +1501,11 @@ static int coli_cuda_load(void){
     RESOLVE_OPT(crude_put, fn_crude_put)
     RESOLVE_OPT(block_elems, fn_block_elems)
     RESOLVE_OPT(tensor_upload_at, fn_tensor_upload_at)
+    RESOLVE_OPT(pfgx_upload, fn_pfgx_upload)
+    RESOLVE_OPT(pfgx_mark, fn_pfgx_slot)
+    RESOLVE_OPT(pfgx_gate, fn_pfgx_slot)
+    RESOLVE_OPT(pfgx_release, fn_pfgx_slot)
+    RESOLVE_OPT(pfgx_sent, fn_pfgx_slot)
     RESOLVE_OPT(chain_ops, fn_chain_ops)
     RESOLVE_OPT(tier_ops, fn_tier_ops)
     RESOLVE_OPT(ink_ops, fn_ink_ops)
@@ -1762,6 +1770,13 @@ int coli_cuda_tensor_host_view(ColiCudaTensor **t, const void *host, int fmt, in
 int coli_cuda_planar_rows(int device, int D, int I){
     return g_cuda.available && g_cuda.planar_rows ? g_cuda.planar_rows(device, D, I) : 0;
 }
+int coli_cuda_pfgx_upload(ColiCudaTensor **tensor, void *dev, size_t cap, const void *weights, int fmt, int I, int O, int device){
+    return g_cuda.available && g_cuda.pfgx_upload ? g_cuda.pfgx_upload(tensor, dev, cap, weights, fmt, I, O, device) : 0;
+}
+int coli_cuda_pfgx_mark(int device, int slot){ return g_cuda.available && g_cuda.pfgx_mark ? g_cuda.pfgx_mark(device, slot) : 0; }
+int coli_cuda_pfgx_gate(int device, int slot){ return g_cuda.available && g_cuda.pfgx_gate ? g_cuda.pfgx_gate(device, slot) : 0; }
+int coli_cuda_pfgx_release(int device, int slot){ return g_cuda.available && g_cuda.pfgx_release ? g_cuda.pfgx_release(device, slot) : 0; }
+int coli_cuda_pfgx_sent(int device, int slot){ return g_cuda.available && g_cuda.pfgx_sent ? g_cuda.pfgx_sent(device, slot) : 0; }
 int coli_cuda_tensor_upload_at(ColiCudaTensor **tensor, void *dev, size_t cap, const void *weights, int fmt, int I, int O, int device){
     return g_cuda.available && g_cuda.tensor_upload_at ? g_cuda.tensor_upload_at(tensor, dev, cap, weights, fmt, I, O, device) : 0;
 }

@@ -368,8 +368,8 @@ static void q36_mtp_kv_rows(Model *m, const int *tok, const float *hid, int R, i
         if (m->mpos || m->rope_delta) { int p3[3]; mrope_at(m, pos0 + r, p3); rope_head_mrope(kh, p3, c->mrope_section, c->rotary_dim, c->theta); }
         else rope_head_partial(kh, pos0 + r, c->rotary_dim, kvd, c->theta);
         size_t dst = ((size_t)h * m->max_t + pos0 + r) * kvd;
-        q36_kv_put(p->Kc, (int64_t)dst, kh, kvd);
-        q36_kv_put(p->Vc, (int64_t)dst, v + (int64_t)r * kvo + h * kvd, kvd);
+        q36_kv_put(p->Kc, (int64_t)dst, kh, kvd, 0, 0);   /* the MTP head keeps float16: k8v4 is off with it (q36_kvq_decide) */
+        q36_kv_put(p->Vc, (int64_t)dst, v + (int64_t)r * kvo + h * kvd, kvd, 0, 1);
     }
     free(cat); free(x); free(nrm); free(k); free(v);
     p->kv_rows += (unsigned long long)R; p->kv_ms += (now_s() - t0) * 1e3;

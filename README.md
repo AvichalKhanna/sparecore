@@ -31,7 +31,7 @@ irm https://raw.githubusercontent.com/AvichalKhanna/sparecore/main/install.ps1 |
 curl -fsSL https://raw.githubusercontent.com/AvichalKhanna/sparecore/ports/install.sh | sh
 ```
 
-Then open a new terminal and start chatting:
+When the install finishes, SpareCore shows its commands and starts at once with the best model already on your PC (it looks in the usual folders, such as LM Studio's and Downloads, in about a second). With none, it offers a small one. Later, type `sparecore` to see every command, or start chatting:
 
 ```
 sparecore chat qwen3.6
@@ -73,7 +73,9 @@ It also rearranges the model file once, so each expert takes one read from the S
 
 | Command | What it does |
 |---|---|
+| `sparecore` | every command, one line each |
 | `sparecore chat qwen3.6` | chat in this window |
+| `sparecore harness qwen3.6` | **experimental:** a coding agent in this window: it reads and writes files, runs commands, searches the web and remembers past sessions. `/models` in it shows your models and downloads more in the background while you keep chatting |
 | `sparecore run qwen3.6` | start it for other apps |
 | `sparecore list` | show the models, and whether they fit your PC |
 | `sparecore status` | show your free memory |

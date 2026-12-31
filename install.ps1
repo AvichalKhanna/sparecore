@@ -6,6 +6,7 @@
 #   $env:SPARECORE_VERSION  a release tag such as v0.1.0 (default: the newest)
 #   $env:SPARECORE_ZIP      a zip already on this PC, with its .sha256 file beside it (no download)
 #   $env:SPARECORE_DIR      the folder to install into
+#   $env:SPARECORE_NO_START 1: do not start SpareCore when the install is done
 & {
     $ErrorActionPreference = 'Stop'
     $ProgressPreference = 'SilentlyContinue'   # Windows PowerShell's progress bar makes downloads many times slower
@@ -89,8 +90,12 @@
     $first = Get-Command sparecore -ErrorAction SilentlyContinue | Select-Object -First 1
     if ($first -and $first.Source -ne "$dir\sparecore.cmd") {
         Write-Host "Another program already answers to 'sparecore': $($first.Source)" -ForegroundColor Yellow
-        Write-Host "Start this one with: & '$dir\sparecore.cmd'"
+        Write-Host "This one is: & '$dir\sparecore.cmd'"
+    }
+    # the commands, then SpareCore itself with the best model on this PC
+    if ($env:SPARECORE_NO_START -ne '1' -and [Environment]::UserInteractive -and -not [Console]::IsInputRedirected) {
+        & "$dir\sparecore.cmd" start
     } else {
-        Write-Host 'Start it with: sparecore'
+        & "$dir\sparecore.cmd" help
     }
 }

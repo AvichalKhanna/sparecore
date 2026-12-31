@@ -11,6 +11,8 @@
 #   SPARECORE_REPO    where to get the source (default this GitHub repository; a folder works too)
 #   SPARECORE_MAKE    make's options instead of the ones chosen here, such as "VK=1" or "CUDA=1 VK=1"
 #   SPARECORE_CHECK   1: also try the engine on small models before installing it (a few minutes)
+#   SPARECORE_NO_START 1: do not start SpareCore when the install is done
+#   SPARECORE_NO_TOOLS 1: do not build the harness tools (Rust), even when cargo is here
 # Everything is inside main, so a download cut short runs nothing.
 
 main() {
@@ -146,6 +148,32 @@ Then run this installer again."
         # shellcheck disable=SC2086
         make -C "$new" PYTHON="$py" $flags $checks || stop "the engine got wrong answers on this computer. Please send us the lines above."
     fi
+    # --- the harness tools (exec-core, Rust): files, shell and web for sparecore harness. Optional: without them the
+    # harness still chats, and says how to add them.
+    step="building the harness tools"
+    [ -f "$HOME/.cargo/env" ] && . "$HOME/.cargo/env"
+    if have rustup && ! cargo --version >/dev/null 2>&1; then
+        rustup default stable >/dev/null 2>&1 || true   # rustup installed with no toolchain chosen
+    fi
+    if [ "${SPARECORE_NO_TOOLS:-0}" = 1 ]; then
+        :
+    elif [ -x "$dir/build/exec-core" ] && ! cargo --version >/dev/null 2>&1; then
+        cp "$dir/build/exec-core" "$new/build/"   # an update on a computer without Rust keeps the tools it had
+    elif cargo --version >/dev/null 2>&1; then
+        say "Building the harness tools (files, shell, web). A few minutes the first time."
+        if (cd "$new/exec-core" && CARGO_INCREMENTAL=0 CARGO_PROFILE_RELEASE_OPT_LEVEL=1 CARGO_PROFILE_RELEASE_CODEGEN_UNITS=256 \
+                CARGO_PROFILE_RELEASE_LTO=false cargo build --release -j "$jobs") >"$new/tools_build.log" 2>&1; then
+            cp "$new/exec-core/target/release/exec-core" "$new/build/"
+            rm -rf "$new/exec-core/target"
+        else
+            note "The harness tools did not build (the log: $dir/tools_build.log). sparecore harness runs without them."
+        fi
+    else
+        note "Rust is not here, so sparecore harness runs without its tools (files, shell, web). To add them:
+  curl https://sh.rustup.rs -sSf | sh -s -- -y --profile minimal
+  and run this installer again."
+    fi
+
     step="installing it"
     printf '%s\n' "$branch" >"$new/.sparecore-install"   # sparecore update and its version check read it
     version=$("$py" "$new/app/cli.py" --version) || stop "the program does not start on this computer."
@@ -184,16 +212,10 @@ Then run this installer again."
     say "$version is installed in $dir"
     first=$(command -v sparecore 2>/dev/null || true)
     if [ -n "$added" ]; then
-        echo "Open a new terminal (the sparecore command was added to $added), then start it with:"
+        echo "The sparecore command was added to $added: in a new terminal, type sparecore to see every command."
     elif [ -n "$first" ] && [ "$first" != "$bin/sparecore" ]; then
-        echo "Another program already answers to 'sparecore': $first. Start this one with:"
-        echo "  $bin/sparecore chat qwen3-0.6b"
-        first=shown
-    else
-        echo "Start it with:"
+        echo "Another program already answers to 'sparecore': $first. This one is $bin/sparecore"
     fi
-    [ "$first" = shown ] || echo "  sparecore chat qwen3-0.6b      (0.4 GB, to check that it works)"
-    echo "  sparecore chat qwen3.6         (12.6 GB; it asks before it downloads)"
     if [ "$os" = Darwin ]; then
         echo
         echo "To find the fastest settings for this Mac once a model is downloaded (a few minutes): sparecore bench"
@@ -201,6 +223,13 @@ Then run this installer again."
     fi
     echo
     echo "To uninstall: rm -rf '$dir' '$bin/sparecore'   (models stay in ~/.local/share/SpareCore Engine)"
+    # the commands, then SpareCore itself with the best model on this computer (the terminal, not the pipe the
+    # installer came from, is its keyboard)
+    if [ "${SPARECORE_NO_START:-0}" != 1 ] && ( : </dev/tty ) 2>/dev/null; then
+        "$py" "$dir/app/cli.py" start </dev/tty || true
+    else
+        "$py" "$dir/app/cli.py" help
+    fi
 }
 
 say() { printf '\033[1;32m%s\033[0m\n' "$*"; }

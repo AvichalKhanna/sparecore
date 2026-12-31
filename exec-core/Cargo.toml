@@ -1,0 +1,43 @@
+[package]
+name = "exec-core"
+version = "0.1.0"
+edition = "2021"
+description = "SpareCore's tool runtime: files, commands, web search, documents and artifacts behind one JSON-lines interface"
+
+[dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "io-util", "io-std", "time", "sync"] }
+serde_json = "1"
+serde_yaml = "0.9"
+csv = "1"
+regex = "1"
+ignore = "0.4"
+globset = "0.4"
+ureq = { version = "2", features = ["json"] }
+rs-trafilatura = "0.2"
+scraper = "0.20"
+tantivy = "0.22"
+docx-rs = "0.4"
+rust_xlsxwriter = "0.79"
+calamine = "0.26"
+lopdf = "0.34"
+zip = { version = "~2.2", default-features = false, features = ["deflate"] }
+quick-xml = "0.36"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
+pulldown-cmark = { version = "0.12", default-features = false, features = ["html"] }
+typst = "0.13"
+typst-pdf = "0.13"
+typst-assets = { version = "0.13", features = ["fonts"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }
+
+[target.'cfg(unix)'.dependencies]
+nix = { version = "0.29", features = ["signal", "process"] }
+
+[profile.release]
+opt-level = 2
+debug = false
+strip = true
+codegen-units = 16
+
+

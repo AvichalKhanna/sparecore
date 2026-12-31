@@ -3370,6 +3370,26 @@ def _qwen_argument(raw, declared, root=None):
     raise ValueError("tool parameter does not match its declared type")
 
 
+QWEN_BLOCK_RE = re.compile(r"<tool_call>(.*?)</tool_call>", re.S)
+
+
+def _qwen_fix_closings(reply):
+    """Slips small quantized models make closing a call, mended inside <tool_call> blocks only (prose is never
+    touched): `<function>` written for `</function>`, `</function>` left out, `</parameter>` left out before
+    the end of the function. A call the model plainly meant then runs instead of failing half way."""
+    def mend(m):
+        body = m.group(1)
+        if "<function=" not in body or "</function>" in body:
+            return m.group(0)
+        b = body.rstrip()
+        if b.endswith("<function>"):
+            b = b[: -len("<function>")].rstrip()
+        if b.count("<parameter=") > b.count("</parameter>"):
+            b += "\n</parameter>"
+        return "<tool_call>" + b + "\n</function>\n</tool_call>"
+    return QWEN_BLOCK_RE.sub(mend, reply or "")
+
+
 def parse_qwen_tool_calls(reply, tools=None, *, strip_text=True):
     """Parse Qwen's XML-ish calls back into OpenAI `tool_calls`.
 
@@ -3429,7 +3449,7 @@ def parse_qwen_tool_calls(reply, tools=None, *, strip_text=True):
             },
         }
 
-    reply = reply or ""
+    reply = _qwen_fix_closings(reply or "")
     matches = list(QWEN_CALL_RE.finditer(reply))
     recovered = False
     if not matches and tools and "<tool_call>" not in reply:
@@ -3523,6 +3543,13 @@ class QwenToolStream:
             call["sent"] += text
             self.emit_call({"index": len(self.live) - 1, "function": {"arguments": text}})
 
+    def _lpreview(self, text):
+        """mine: a list or object value (slides, rows) is sent in the arguments only whole, once parsed, so that
+        what streams is always the parsed call. Its text as the model writes it goes out beside them, for
+        display only: delta.x_tool_preview {index, key, text}. Clients that do not know the field ignore it."""
+        if text and self.live and os.environ.get("COLI_TOOL_PREVIEW") != "0":
+            self.emit_call({"x_preview": {"index": len(self.live) - 1, "key": self.lkey, "text": text}})
+
     def _live(self, text):
         """The held text after a marker, turned into tool-call deltas as far as it is certain."""
         if self.ldead:
@@ -3587,6 +3614,7 @@ class QwenToolStream:
                             self._lsend(json.dumps(out, ensure_ascii=False)[1:-1])
                         else:
                             self.lraw.append(out)
+                            self._lpreview(out)
                     return
                 val, rest = b[:i], b[i + len(PCLOSE):]
                 if rest[:1] in (">", "="):
@@ -3594,6 +3622,7 @@ class QwenToolStream:
                 if self.lstr:
                     self._lsend(json.dumps(val, ensure_ascii=False)[1:-1] + '"')
                 else:
+                    self._lpreview(val)
                     raw = "".join(self.lraw) + val
                     call = self.live[-1]
                     declared = (self.lschema.get(call["name"]) or {}).get(self.lkey) or {}
@@ -7849,7 +7878,7 @@ def engine_chats(engine):
 
 
 # Request-scoped frames that show the engine is still working on that request.
-_PROGRESS_FRAMES = frozenset(("ACCEPT", "DATA", "ECHO", "TOOL", "DECISION"))
+_PROGRESS_FRAMES = frozenset(("ACCEPT", "DATA", "ECHO", "TOOL", "DECISION", "PREFILL"))
 
 
 class _Pending:
@@ -8414,6 +8443,17 @@ class Engine:
                     self.tiers = {"vram": int(fields[1]), "ram": int(fields[2]),
                                   "disk": int(fields[3]), "vram_gb": float(fields[4]),
                                   "ram_gb": float(fields[5])}
+                elif kind == "PREFILL" and len(fields) == 4:
+                    # mine: the prompt's reading progress, "PREFILL <id> <done> <total>" (twice a second at most):
+                    # kept on the live entry, which /health shows the chat
+                    try:
+                        done, total = int(fields[2]), int(fields[3])
+                    except ValueError:
+                        continue
+                    with self.live_lock:
+                        lv = self.live.get(fields[1])
+                        if lv is not None:
+                            lv["read_done"], lv["read_total"] = done, total
                 elif kind == "ERROR" and len(fields) >= 2:
                     request_id = fields[1]
                     message = " ".join(fields[2:]) or "engine request failed"
@@ -8458,6 +8498,7 @@ class Engine:
                             "elapsed_s": round(now - lv["started"], 3),
                             "read_s": round((first or now) - lv["started"], 3),
                             "prompt_tokens": lv["prompt_tokens"], "tokens": n,
+                            "read_done": lv.get("read_done"), "read_total": lv.get("read_total"),
                             "forwards": max(0, self.hits_live_seq - lv["forwards0"]),
                             "tok_s": round(avg, 3), "tok_s_now": round(cur, 3)})
         return out
@@ -10793,6 +10834,10 @@ class APIHandler(BaseHTTPRequestHandler):
                 sideband = ToolSideband(ARCH == "kimi", stop_sequences,
                                         ignore_leading_stop)
                 def emit_call(delta):                   # mine: a call's deltas while it is written
+                    if "x_preview" in delta:            # display-only text of a value not yet parsed
+                        event([{"index": 0, "delta": {"x_tool_preview": delta["x_preview"]},
+                                "logprobs": None, "finish_reason": None}])
+                        return
                     event([{"index": 0, "delta": {"tool_calls": [delta]},
                             "logprobs": None, "finish_reason": None}])
                 live_off = os.environ.get("COLI_TOOL_LIVE") == "0"

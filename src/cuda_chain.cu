@@ -77,6 +77,7 @@ struct CcCtx {
     int f2_big;  /* cc_attn_f2's head dim 256 (66 KiB of shared memory): 1 allowed, -1 refused, 0 not asked */
     int f2_big_h;   /* the same for its float16 cache's kernel */
     int tiled_f2_big[2];
+    int f2_one[2];   /* head dim 256, blocks of 32 keys in one K/V buffer (50.7 KB), [float16 cache] */
     int f2_mid, f2_mid_h;   /* the same for head dim 256's blocks of 16 keys (49.5 KiB: a T4 gives 64) */
     int f2_b3[2], f2_m3[2], f2_b6[2];   /* the same for its three- and six-warp kernels (12 query heads a kv head), [float16 cache] */
     cudaStream_t stream;
@@ -1048,8 +1049,10 @@ __device__ __forceinline__ void cc_f2_put(__half *d, float4 v, float s) {
 #endif
 template<int HD, int NW, int BC, bool QREG>
 static constexpr size_t cc_f2_smem_bytes() { return ((size_t)2 * BC * (HD + 8) + (QREG ? 0 : (size_t)16 * NW * (HD + 8))) * 2; }
+template<int HD, int NW, int BC>
+static constexpr size_t cc_f2_smem_bytes1() { return ((size_t)BC * (HD + 8) + (size_t)16 * NW * (HD + 8)) * 2; }
 enum CcF2Pass { CC_F2_DIRECT, CC_F2_WRITE_QK, CC_F2_READ_QK };
-template<int HD, int NW, int BC, bool QREG, typename KT = float, CcF2Pass pass = CC_F2_DIRECT>
+template<int HD, int NW, int BC, bool QREG, typename KT = float, CcF2Pass pass = CC_F2_DIRECT, bool KV1 = false>
 __global__ static void __launch_bounds__(32 * NW) cc_attn_f2(const float *__restrict__ q, const KT *__restrict__ kc,
         const KT *__restrict__ vc, float *__restrict__ o, const float *__restrict__ gt, CcAttn p, int GQ,
         int win, const float *__restrict__ snk, int sink_off, int ring, const int *__restrict__ sel_) {
@@ -1058,8 +1061,9 @@ __global__ static void __launch_bounds__(32 * NW) cc_attn_f2(const float *__rest
     constexpr int LD = HD + 8, BR = 16 * NW, NT = 32 * NW, NKT = BC / 8, NDT = HD / 8, KS = HD / 16;
     static_assert(!QREG || BR <= 2 * BC, "Q is staged where K and V go");
     extern __shared__ __align__(16) unsigned char cc_f2_sm[];
-    __half *sK = reinterpret_cast<__half *>(cc_f2_sm), *sV = pass == CC_F2_READ_QK ? sK : sK + BC * LD;
-    __half *sQ = QREG || pass == CC_F2_READ_QK ? sK : sV + BC * LD;
+    __half *sK = reinterpret_cast<__half *>(cc_f2_sm), *sV = pass == CC_F2_READ_QK || KV1 ? sK : sK + BC * LD;
+    __half *sQ = QREG || pass == CC_F2_READ_QK ? sK : KV1 ? sK + BC * LD : sV + BC * LD;
+    static_assert(!KV1 || (pass == CC_F2_DIRECT && !QREG), "one K/V buffer: the direct pass, Q in shared memory");
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, gid = lane >> 2, tig = lane & 3;
     const int TPB = BR / GQ, g = blockIdx.y, t0 = blockIdx.x * TPB, S = p.S, pb = p.pos_base, nt = pb + S;
     const int tlast = min(t0 + TPB, S) - 1;
@@ -1152,17 +1156,19 @@ __global__ static void __launch_bounds__(32 * NW) cc_attn_f2(const float *__rest
             if (key < nt && (!sel || ((any >> kl) & 1u))) {
                 size_t at = (size_t)(g * p.cap + (ring ? key % ring : key)) * HD + d;
                 if constexpr (pass != CC_F2_READ_QK) kv = cc_kv4(kc, p.k_off + at);
-                if constexpr (pass != CC_F2_WRITE_QK) vv = cc_kv4(vc, p.v_off + at);
+                if constexpr (pass != CC_F2_WRITE_QK && !KV1) vv = cc_kv4(vc, p.v_off + at);
             }
             if constexpr (pass != CC_F2_READ_QK) cc_f2_put(sK + kl * LD + d, kv, 1.f);
-            if constexpr (pass != CC_F2_WRITE_QK) cc_f2_put(sV + kl * LD + d, vv, 1.f);
+            if constexpr (pass != CC_F2_WRITE_QK && !KV1) cc_f2_put(sV + kl * LD + d, vv, 1.f);
         }
         __syncthreads();
         /* none of this warp's rows sees a key of the block: past its last row, or before its
          * first row's window, or none of its tokens selects one */
         unsigned wsel = sel ? 0u : 1u;
         if (sel) for (int j = wt0; j <= wt1 && j < TPB; j++) wsel |= smk[j];
-        if (k0 <= whi && (win <= 0 || k0 + BC - 1 + win > wlo) && wsel) {
+        const bool act = k0 <= whi && (win <= 0 || k0 + BC - 1 + win > wlo) && wsel;
+        uint32_t pa[BC / 16][4];
+        if (act) {
             __align__(16) float sc[NKT][4];
             // Each lane's four MMA results are stored together, in the same warp and key order.
             size_t slot = ((((size_t)g * gridDim.x + blockIdx.x) * (1 + (nt - 1) / BC) + kb) * NW + warp) * NKT * 32 + lane;
@@ -1221,7 +1227,6 @@ __global__ static void __launch_bounds__(32 * NW) cc_attn_f2(const float *__rest
             { l0 *= c0; l1 *= c1; }
             #pragma unroll
             for (int dt = 0; dt < NDT; dt++) { oa[dt][0] *= c0; oa[dt][1] *= c0; oa[dt][2] *= c1; oa[dt][3] *= c1; }
-            uint32_t pa[BC / 16][4];
             #pragma unroll
             for (int j = 0; j < NKT; j++) {
                 float p0 = sc[j][0] > -1e29f ? __expf(sc[j][0] - m0) : 0.f, p1 = sc[j][1] > -1e29f ? __expf(sc[j][1] - m0) : 0.f;
@@ -1230,15 +1235,39 @@ __global__ static void __launch_bounds__(32 * NW) cc_attn_f2(const float *__rest
                 pa[j >> 1][(j & 1) * 2] = cc_f2_pack(p0, p1);
                 pa[j >> 1][(j & 1) * 2 + 1] = cc_f2_pack(p2, p3);
             }
-            #pragma unroll
-            for (int kk = 0; kk < BC / 16; kk++)
+            if constexpr (!KV1) {
                 #pragma unroll
-                for (int dt = 0; dt < NDT; dt += 2) {
-                    uint32_t b[4];
-                    cc_f2_ldmt(b, sV + (kk * 16 + vr) * LD + dt * 8 + vcol);
-                    cc_f2_mma(oa[dt], pa[kk], b[0], b[1]);
-                    cc_f2_mma(oa[dt + 1], pa[kk], b[2], b[3]);
-                }
+                for (int kk = 0; kk < BC / 16; kk++)
+                    #pragma unroll
+                    for (int dt = 0; dt < NDT; dt += 2) {
+                        uint32_t b[4];
+                        cc_f2_ldmt(b, sV + (kk * 16 + vr) * LD + dt * 8 + vcol);
+                        cc_f2_mma(oa[dt], pa[kk], b[0], b[1]);
+                        cc_f2_mma(oa[dt + 1], pa[kk], b[2], b[3]);
+                    }
+            }
+        }
+        if constexpr (KV1) {   /* one buffer: V where K was, once every warp has its scores */
+            __syncthreads();
+            for (int e = tid; e < BC * HD / 4; e += NT) {
+                int kl = e / (HD / 4), d = (e - kl * (HD / 4)) * 4, key = k0 + kl;
+                float4 vv = make_float4(0.f, 0.f, 0.f, 0.f);
+                if (key < nt && (!sel || ((any >> kl) & 1u)))
+                    vv = cc_kv4(vc, p.v_off + (size_t)(g * p.cap + (ring ? key % ring : key)) * HD + d);
+                cc_f2_put(sV + kl * LD + d, vv, 1.f);
+            }
+            __syncthreads();
+            if (act) {
+                #pragma unroll
+                for (int kk = 0; kk < BC / 16; kk++)
+                    #pragma unroll
+                    for (int dt = 0; dt < NDT; dt += 2) {
+                        uint32_t b[4];
+                        cc_f2_ldmt(b, sV + (kk * 16 + vr) * LD + dt * 8 + vcol);
+                        cc_f2_mma(oa[dt], pa[kk], b[0], b[1]);
+                        cc_f2_mma(oa[dt + 1], pa[kk], b[2], b[3]);
+                    }
+            }
         }
         if constexpr (pass != CC_F2_WRITE_QK) __syncthreads();   /* sK and sV are rewritten next block */
     }
@@ -1382,20 +1411,20 @@ __global__ static void __launch_bounds__(32 * NW) cc_attn_full_k(const float *__
 #if !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__)   /* the opt-in limit's attribute is CUDA's */
 /* cc_attn_f2 at head dim 256 with blocks of BC keys (1: launched); ok says whether the card gives
  * its shared memory, asked once: 1 allowed, -1 refused, 0 not asked */
-template <int BC, typename KT, int NW = 4>
+template <int BC, typename KT, int NW = 4, bool KV1 = false>
 static int cc_f2_256(CcCtx *c, int &ok, dim3 fg, CcBuf *q, CcBuf *kc, CcBuf *vc, CcBuf *o, CcBuf *gate, const CcAttn *p,
                      int G, int win, const float *sk, int so, int ring, const int *sel) {
-    const size_t sm = cc_f2_smem_bytes<256, NW, BC, false>();
+    const size_t sm = KV1 ? cc_f2_smem_bytes1<256, NW, BC>() : cc_f2_smem_bytes<256, NW, BC, false>();
     if (!ok) {
         int optin = 0;
         ok = cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, c->device) == cudaSuccess &&
              (size_t)optin >= sm &&
-             cudaFuncSetAttribute(cc_attn_f2<256, NW, BC, false, KT>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sm) == cudaSuccess
+             cudaFuncSetAttribute(cc_attn_f2<256, NW, BC, false, KT, CC_F2_DIRECT, KV1>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sm) == cudaSuccess
              ? 1 : -1;
         (void)cudaGetLastError();
     }
     if (ok < 0) return 0;
-    coli_launch(cc_attn_f2<256, NW, BC, false, KT>, fg, 32 * NW, sm, c->stream, fp(q), kvp<KT>(kc), kvp<KT>(vc), fpw(o), fp(gate), *p, G, win, sk, so,
+    coli_launch(cc_attn_f2<256, NW, BC, false, KT, CC_F2_DIRECT, KV1>, fg, 32 * NW, sm, c->stream, fp(q), kvp<KT>(kc), kvp<KT>(vc), fpw(o), fp(gate), *p, G, win, sk, so,
                 ring, sel);
     return 1;
 }
@@ -1866,8 +1895,15 @@ static int cc_attn_f2_go(CcCtx *c, CcBuf *q, CcBuf *kc, CcBuf *vc, CcBuf *o, CcB
     } else {   /* blocks of 32 keys where the card gives 66 KiB, else of 16 (49.5 KiB: a T4 gives 64) */
         int &big = sizeof(KT) == 2 ? c->f2_big_h : c->f2_big;   /* a float16 cache's kernels are other functions */
         int &mid = sizeof(KT) == 2 ? c->f2_mid_h : c->f2_mid;
-        if (!cc_f2_256<32, KT>(c, big, fg, q, kc, vc, o, gate, p, G, win, sk, so, ring, sel) &&
-            !cc_f2_256<16, KT>(c, mid, fg, q, kc, vc, o, gate, p, G, win, sk, so, ring, sel)) return 0;
+        static int one = -1;   /* COLI_CUDA_F2_ONEBUF=0: no one-buffer blocks of 32 keys */
+        if (one < 0) { const char *e = getenv("COLI_CUDA_F2_ONEBUF"); one = !(e && *e == '0'); }
+        if (cc_f2_256<32, KT>(c, big, fg, q, kc, vc, o, gate, p, G, win, sk, so, ring, sel)) return 1;
+        if (one && cc_f2_256<32, KT, 4, true>(c, c->f2_one[sizeof(KT) == 2], fg, q, kc, vc, o, gate, p, G, win, sk, so, ring, sel)) {
+            static int said = 0;
+            if (!said) { said = 1; fprintf(stderr, "[cuda] attention: blocks of 32 keys in one K/V buffer (head dim 256)\n"); }
+            return 1;
+        }
+        if (!cc_f2_256<16, KT>(c, mid, fg, q, kc, vc, o, gate, p, G, win, sk, so, ring, sel)) return 0;
     }
     return 1;
 #else

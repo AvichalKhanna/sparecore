@@ -1,7 +1,8 @@
 """sparecore: run big mixture-of-experts models on this PC.
 
-  sparecore                    choose a model and start it
+  sparecore                    this list of commands
   sparecore chat [NAME]        talk to a model in this window; starts it if it is not running
+  sparecore harness [NAME]     (experimental) a coding agent in this window: files, shell, web, memory
   sparecore list               the models it can download, and which fit this PC
   sparecore run NAME           download (it asks first), prepare and start a model
   sparecore run FILE.gguf      the same with a GGUF file you already have (any part of a split one)
@@ -180,16 +181,24 @@ def progress_line():
     return show
 
 
-def prepare(source, folder, facts, extra, link=False):
-    """Make the model folder the engine reads; experts are rewritten one per disk read (--mode copy)."""
+def prepare(source, folder, facts, extra, link=False, log=None):
+    """Make the model folder the engine reads; experts are rewritten one per disk read (--mode copy). log: a file
+    for its output instead of the screen (a download in the background of a chat)."""
     mode = "copy" if facts["experts"] and not link else "link"
-    say("Preparing the model for fast reading from the SSD..." if mode == "copy" else "Preparing the model...")
-    done = subprocess.run([sys.executable, str(ROOT / "server" / "tools" / "gguf_import.py"), str(source), str(folder),
-                           "--mode", mode])
+    if log is None:
+        say("Preparing the model for fast reading from the SSD..." if mode == "copy" else "Preparing the model...")
+    out = open(log, "ab") if log else None
+    try:
+        done = subprocess.run([sys.executable, str(ROOT / "server" / "tools" / "gguf_import.py"), str(source), str(folder),
+                               "--mode", mode], stdout=out, stderr=subprocess.STDOUT if out else None,
+                              stdin=subprocess.DEVNULL if out else None)
+    finally:
+        if out:
+            out.close()
     if done.returncode:
         for stale in folder.glob("*.tmp"):   # its half-written copy
             stale.unlink()
-        raise Stop("The model could not be prepared; the reason is above.")
+        raise Stop(f"The model could not be prepared; the reason is {'in ' + str(log) if log else 'above'}.")
     write_json(folder / MARK, {"facts": facts, "mode": mode, "version": version(), **extra})
 
 
@@ -211,6 +220,148 @@ def install_model(entry, yes, link=False):
     if read_json(folder / "gguf.json", {}).get("mode") == "copy":
         shutil.rmtree(folder / "download")   # our own download; the prepared copy holds the same weights
     return folder
+
+
+def fetch_model(name, progress, stage):
+    """A catalogue model downloaded and prepared with no questions and nothing printed: /models get in the harness
+    runs this in a thread while the chat goes on. stage(text) names the step; Stop says why it could not."""
+    entry = next((m for m in catalog() if m["id"] == name.lower()), None)
+    if not entry:
+        raise Stop(f"no model called {name} in the catalogue")
+    need = disk_needed(entry["size"], entry["facts"])
+    root = models_dir()
+    if profiler.disk_free(root) < need:
+        raise Stop(f"it needs {gb(need)} free in {root} and has {gb(profiler.disk_free(root))}; "
+                   f"free some space or choose another folder with sparecore models FOLDER")
+    folder = root / entry["id"]
+    source = folder / "download" / entry["file"]
+    hf_download.download(hf_download.file_url(entry["repo"], entry["revision"], entry["file"]), str(source),
+                         entry["size"], entry["sha256"], progress=progress)
+    stage("preparing")
+    prepare(source, folder, entry["facts"], {"id": entry["id"], "name": entry["name"], "status": entry["status"]},
+            log=home() / "download.log")
+    if read_json(folder / "gguf.json", {}).get("mode") == "copy":
+        shutil.rmtree(folder / "download")
+    return folder
+
+
+# GGUF files already on this PC: the folders other apps keep them in, searched a few levels deep with a time limit
+SKIP_DIRS = {"node_modules", ".git", "windows", "program files", "program files (x86)", "$recycle.bin", "appdata",
+             "library", "site-packages", "__pycache__", ".venv", "venv", "system volume information", "proc", "sys"}
+
+
+def model_places():
+    h = Path.home()
+    places = [models_dir(), h / ".lmstudio" / "models", h / ".cache" / "lm-studio" / "models",
+              h / ".cache" / "huggingface" / "hub", h / "jan" / "models", h / "models", h / "Models", h / "Downloads",
+              h / "Desktop", h / "Documents", h / "AI", h / "llm", h / "LLM"]
+    local = os.environ.get("LOCALAPPDATA")
+    if local:
+        places += [Path(local) / "nomic.ai" / "GPT4All", Path(local) / "llama.cpp"]
+    if os.name == "nt":   # the other drives: their top folders named like model folders
+        for root, _free in profiler.drives():
+            for sub in ("models", "Models", "AI", "LLM", "llm", "gguf", "SpareCore Models"):
+                places.append(Path(root) / sub)
+    else:
+        places += [Path("/opt/models"), Path("/mnt"), Path("/Volumes")] if sys.platform == "darwin" else [Path("/opt/models")]
+    seen, out = set(), []
+    for p in places:
+        key = str(p).lower()
+        if key not in seen and p.is_dir():
+            seen.add(key)
+            out.append(p)
+    return out
+
+
+def find_local_models(limit=2.5, depth=4):
+    """[(path, bytes)] GGUF model files on this PC, the first part of split ones, in under `limit` seconds."""
+    stop_at, found, seen = time.monotonic() + limit, [], set()
+    def walk(d, level):
+        if time.monotonic() > stop_at:
+            return
+        try:
+            entries = list(os.scandir(d))
+        except OSError:
+            return
+        for e in entries:
+            try:
+                if e.is_file(follow_symlinks=True) and e.name.lower().endswith(".gguf"):
+                    low = e.name.lower()
+                    if "mmproj" in low or low.startswith("ggml-vocab") or ".part" in low:
+                        continue
+                    split = SPLIT.fullmatch(e.name)
+                    if split and split[2] != "00001":
+                        continue
+                    size = e.stat().st_size
+                    real = os.path.realpath(e.path).lower()
+                    if size > 100 << 20 and real not in seen:
+                        seen.add(real)
+                        found.append((Path(e.path), size))
+                elif level < depth and e.is_dir(follow_symlinks=False) and e.name.lower() not in SKIP_DIRS \
+                        and not e.name.startswith("."):
+                    walk(e.path, level + 1)
+            except OSError:
+                pass
+    for place in model_places():
+        walk(place, 0)
+    return found
+
+
+def best_local_model(args):
+    """The model to start with: the one used last, else the biggest of this PC's models the engine runs and that
+    fits now (prepared ones first: they start at once). None when there is none."""
+    have, last = installed(), config().get("last")
+    if last in have:
+        return last, f"{last} (used last time)"
+    snap = profiler.snapshot(gpu=not args.cpu, backends=backends())
+    def fits(facts):
+        try:
+            return planner.make_plan(facts, snap, use_gpu=not args.cpu, backends=backends(), igpu=args.igpu)["ok"]
+        except Exception:
+            return False
+    ready = [(n, i) for n, i in have.items() if fits((i.get("facts") or {}))]
+    if ready:
+        name, _ = max(ready, key=lambda x: (x[1].get("facts") or {}).get("params", 0) or _size(Path(x[1]["folder"])))
+        return name, f"{name} (on this PC, ready)"
+    t0 = time.monotonic()
+    files = find_local_models()
+    took = time.monotonic() - t0
+    good = []
+    for path, size in sorted(files, key=lambda x: -x[1]):
+        try:
+            facts = read_facts(path)
+        except Stop:
+            continue
+        if facts["arch"] in planner.ENGINE_ARCHES and fits(facts):
+            good.append((path, size))
+            break   # biggest first: the first that runs and fits is the one
+    say(f"Looked for models on this PC: {len(files)} GGUF file(s) found in {took:.1f} s.")
+    if good:
+        return str(good[0][0]), f"{good[0][0].name} ({gb(good[0][1])}, found in {good[0][0].parent})"
+    return None, None
+
+
+def start_command(args):
+    """sparecore start: what the installer runs at the end. The commands, then the harness with the best model
+    on this PC; with none, it offers a small download."""
+    show_commands()
+    if args.model:
+        return harness_command(args)
+    name, why = best_local_model(args)
+    if name:
+        say(f"Starting {why} in sparecore harness. Ctrl+C or /exit leaves; /models shows more models.")
+        args.model = name
+        return harness_command(args)
+    small = next((m for m in catalog() if m["id"] == "qwen3-0.6b"), catalog()[0])
+    say("No model the engine runs was found on this PC.")
+    if not sys.stdin or not sys.stdin.isatty():
+        say(f"Start with: sparecore harness {small['id']}   ({gb(small['size'])})")
+        return None
+    if ask(f"Download {small['id']} ({gb(small['size'])}, to check that it works) and start it?", False):
+        args.model, args.yes = small["id"], True
+        return harness_command(args)
+    say("Later: sparecore harness qwen3.6 (12.6 GB) or sparecore list for what fits this PC.")
+    return None
 
 
 SPLIT = re.compile(r"(.*)-(\d{5})-of-(\d{5})\.gguf")
@@ -523,13 +674,88 @@ def stop_server(server):
             server.kill()
 
 
-def chat_command(args):
-    """Talks to the model already running on the port, or starts one, and stops it again at the end."""
-    model = chat.running_model(args.port)
+def chat_command(args, mod=None):
+    """A chat; /model in it stops this model and starts another, and the conversation carries over. A model that
+    does not start (it does not fit, it fails) gives way to the one before, with the conversation."""
+    carry, before = None, None
+    while True:
+        try:
+            result = chat_once(args, carry, mod or chat)
+        except Stop as error:
+            if before is None:
+                raise
+            say(f"{Path(args.model).name} did not start: {error}")
+            say(f"Going back to {Path(before).name}...")
+            args.model, before = before, None
+            continue
+        if not (isinstance(result, tuple) and result and result[0] == "switch"):
+            return None
+        _, target, carry = result
+        before, args.model = args.model, target
+        args.yes = True   # chosen and confirmed in the chat: no second question
+        say(f"Switching to {Path(target).name}...")
+
+
+def _size(p):
+    try:
+        if p.is_file():
+            return p.stat().st_size
+        return sum(e.stat().st_size for e in os.scandir(p) if e.is_file())
+    except OSError:
+        return 0
+
+
+def switch_choices(current=None):
+    """What /model offers: [{label, target, download}] the models on this PC (SpareCore's folder, and the folder
+    the running model is in), then the catalogue's models not downloaded yet."""
+    out, seen = [], set()
+    def add(path, name=None):
+        key = str(Path(path).resolve()).lower()
+        if key in seen:
+            return
+        seen.add(key)
+        running = current and key == str(Path(current).resolve()).lower()
+        size = _size(Path(path))
+        shown = gb(size) if size > 50 << 20 else "linked"   # a folder of links to the GGUF elsewhere
+        out.append({"label": f"{name or Path(path).name:44} {shown:>8}" + ("   (running)" if running else ""),
+                    "target": str(path), "download": False, "running": bool(running)})
+    for name, info in installed().items():
+        add(info["folder"], name)
+    places = [models_dir()]
+    if current:
+        places.append(Path(current).expanduser().resolve().parent)
+    for place in places:
+        try:
+            for d in sorted(place.iterdir()):
+                if (d.is_dir() and (d / "gguf.json").is_file()) or (d.is_file() and d.suffix.lower() == ".gguf"):
+                    add(d)
+        except OSError:
+            pass
+    have = {k.lower() for k in installed()}
+    for m in catalog():
+        if m["id"] not in have:
+            out.append({"label": f"{m['id']:44} {gb(m['size']):>8}   download \u00b7 {m['status']}: {m['name']}",
+                        "target": m["id"], "download": True, "size": m["size"], "running": False})
+    return out
+
+
+def harness_command(args):
+    """sparecore harness: the same start and stop as chat, with the coding agent (harness.py) in the window."""
+    import harness   # its screen and tools load only when asked for
+    return chat_command(args, harness)
+
+
+def chat_once(args, carry=None, mod=chat):
+    """Talks to the model already running on the port, or starts one, and stops it again at the end. `mod` is the
+    conversation: chat (plain) or harness (the coding agent)."""
+    model = mod.running_model(args.port)
     if model:
-        if args.model:
+        if args.model and not carry:
             say(f"{model} is already running, so this chat uses it.")
-        return chat.talk_to(args.port, model)
+        if mod is chat:
+            return chat.talk_to(args.port, model)
+        return mod.talk_to(args.port, model, home=home(), ctx=getattr(args, "ctx", None), carry=carry,
+                           models=lambda: switch_choices(), fetch=fetch_model)
     if not args.model and not pick(args):
         return None
     folder, name, _, plan = plan_start(args)
@@ -537,6 +763,9 @@ def chat_command(args):
         return None
     log = home() / "engine.log"
     log.parent.mkdir(parents=True, exist_ok=True)
+    # one line per tool-using request (the server's own trace): failures like a call written in the thinking
+    # can then be counted on real replies, not guessed
+    os.environ.setdefault("COLI_TOOL_TRACE", str(home() / "tool_trace.jsonl"))
     # Metal is new: an engine that fails on the Mac's GPU is started again on the processor
     metal = plan["gpu"] and "metal" in backends() and not args.cpu
 
@@ -552,7 +781,7 @@ def chat_command(args):
     server = start(args.cpu)
     job = tie_to_this_program(server)   # noqa: F841 (held open while the chat runs)
     try:
-        while not (model := chat.running_model(args.port)):
+        while not (model := mod.running_model(args.port)):
             if server.poll() is not None:
                 if not metal:
                     raise Stop(f"{name} did not start. The end of {log}:\n{log_tail(log)}")
@@ -571,13 +800,50 @@ def chat_command(args):
             if on_metal:   # the engine may have stopped, or answered with an error
                 reason = (reason + " " if reason else "") + (
                     f"It was running on the Mac's GPU, which is new: to use the processor instead, run "
-                    f"sparecore chat {folder.name} --cpu, and please send us {log}.")
+                    f"sparecore {'chat' if mod is chat else 'harness'} {folder.name} --cpu, and please send us {log}.")
             return reason
-        chat.talk_to(args.port, model, why=why)
+        def switch(target):
+            """/model inside the chat: this model stopped, `target` started, the chat's screen kept. Returns
+            (the new model's id, what the launcher said); raises Stop when it did not start, after the model
+            before was started again. What would print (the plan, notes) is collected for the chat to show."""
+            nonlocal server, job, folder, metal, on_metal
+            said, keep, offer = [], globals()["say"], programs.offer
+            globals()["say"] = lambda text="": said.append(str(text))
+            programs.offer = lambda *a, **k: False   # its typed question would hang inside the chat's screen
+            before = args.model
+            try:
+                stop_server(server)
+                try:
+                    args.model, args.yes = target, True
+                    folder, _, _, _ = plan_start(args)
+                    metal = on_metal = False
+                    server = start(args.cpu)
+                    job = tie_to_this_program(server)   # noqa: F841
+                    while not (new := chat.running_model(args.port)):
+                        if server.poll() is not None:
+                            raise Stop(f"it stopped while starting. The end of {log}:\n{log_tail(log)}")
+                        time.sleep(0.5)
+                    return new, said
+                except Stop as error:
+                    args.model = before
+                    folder, _, _, _ = plan_start(args)
+                    server = start(args.cpu)
+                    job = tie_to_this_program(server)   # noqa: F841
+                    while not chat.running_model(args.port):
+                        if server.poll() is not None:
+                            raise Stop(f"{error}. The model before did not start again either: {log_tail(log)}")
+                        time.sleep(0.5)
+                    raise Stop(f"{error} (the model before is running again)")
+            finally:
+                globals()["say"] = keep
+                programs.offer = offer
+        if mod is chat:
+            return chat.talk_to(args.port, model, why=why)
+        return mod.talk_to(args.port, model, why=why, home=home(), ctx=getattr(args, "ctx", None),
+                           models=lambda: switch_choices(str(folder)), carry=carry, switch=switch, fetch=fetch_model)
     finally:
         say("Stopping the model...")
         stop_server(server)
-    return None
 
 
 # ------------------------------------------------------------------ the other commands
@@ -823,10 +1089,48 @@ def pick(args):
     return True
 
 
-def choose(args):
-    """sparecore on its own."""
-    if pick(args):
-        run(args)
+COMMANDS = (
+    ("Talk", (
+        ("chat [MODEL]", "talk to a model in this window", ""),
+        ("harness [MODEL]", "a coding agent: files, shell, web, memory", "EXPERIMENTAL"),
+        ("run MODEL", "start a model as a local endpoint for other apps", ""))),
+    ("Models", (
+        ("list", "models it can download, and which fit this PC", ""),
+        ("remove MODEL", "delete a downloaded model", ""),
+        ("models [FOLDER]", "show or change the folder models are kept in", ""))),
+    ("This PC", (
+        ("status", "memory, GPU, disk, and the programs using the most RAM", ""),
+        ("cleanup", "close programs that use a lot of RAM (you pick which)", ""),
+        ("bench [MODEL]", "find the fastest engine settings for this PC", ""))),
+    ("SpareCore", (
+        ("update", "install the newest version (models and settings stay)", ""),
+        ("help", "this list", ""))),
+)
+
+
+def show_commands(args=None):
+    """sparecore on its own, and sparecore help: every command, grouped, one line each."""
+    color = sys.stdout.isatty() and not os.environ.get("NO_COLOR")
+    if color and os.name == "nt":
+        os.system("")   # turns on the console's colour codes (Windows 10 and newer)
+    def c(code, text):
+        return f"\033[{code}m{text}\033[0m" if color else text
+    say("")
+    say(f"  {c('1;32', 'SpareCore engine')} {c('2', version())}  {c('2', '|')}  big AI models on small PCs")
+    for group, rows in COMMANDS:
+        say("")
+        say(f"  {c('1', group)}")
+        for usage, about, tag in rows:
+            say(f"    {c('32', 'sparecore')} {usage:<17} {c('2', about)}" + (f"  {c('1;33', tag)}" if tag else ""))
+    last = config().get("last")
+    say("")
+    if last and last in installed():
+        say(f"  {c('1', 'Last used')}   sparecore chat {last}")
+    else:
+        say(f"  {c('1', 'First time?')} sparecore chat qwen3-0.6b   {c('2', '(0.4 GB, checks that it works)')}")
+        say(f"  {c('1', 'Big model')}   sparecore chat qwen3.6      {c('2', '(12.6 GB, asks before it downloads)')}")
+    say(f"  {c('2', 'More on a command: sparecore COMMAND --help  |  github.com/AvichalKhanna/sparecore')}")
+    say("")
 
 
 # ------------------------------------------------------------------ updates
@@ -902,14 +1206,14 @@ def update(args):
     if kind == "windows":
         # the installer cannot replace the folder while this program runs from it: it starts in its own window
         # and waits for this one to end
-        command = (f"Start-Sleep 2; irm https://raw.githubusercontent.com/{REPO}/main/install.ps1 | iex; "
+        command = (f"Start-Sleep 2; $env:SPARECORE_NO_START='1'; irm https://raw.githubusercontent.com/{REPO}/main/install.ps1 | iex; "
                    "Read-Host 'Press Enter to close'")
         subprocess.Popen(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", command],
                          creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0))
         say("The update continues in a new window.")
         return
     branch = source_branch()
-    env = {**os.environ, "SPARECORE_DIR": str(ROOT), "SPARECORE_BRANCH": branch}
+    env = {**os.environ, "SPARECORE_DIR": str(ROOT), "SPARECORE_BRANCH": branch, "SPARECORE_NO_START": "1"}
     # The source through git from github.com, and the installer from it: some networks block raw.githubusercontent.com
     # (seen 30 December 2026: `curl -fsSL ... | sh` then ran an empty script and said nothing)
     import tempfile
@@ -929,13 +1233,16 @@ def parser():
     ap = argparse.ArgumentParser(prog="sparecore", description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--version", action="version", version=f"SpareCore engine {version()}")
-    ap.set_defaults(call=choose, yes=False, link=False, cpu=False, igpu=False, force=False, dry_run=False, port=8080, ctx=None,
+    ap.set_defaults(call=show_commands, yes=False, link=False, cpu=False, igpu=False, force=False, dry_run=False, port=8080, ctx=None,
                     rest=[])
     sub = ap.add_subparsers(metavar="COMMAND")
     for command, call, about in (("run", run, "start a model"),
-                                 ("chat", chat_command, "talk to a model in this window")):
+                                 ("chat", chat_command, "talk to a model in this window"),
+                                 ("harness", harness_command,
+                                  "(experimental) a coding agent in this window: files, shell, web, memory"),
+                                 ("start", start_command, "the commands, then the harness with the best model on this PC")):
         p = sub.add_parser(command, help=about)
-        p.add_argument("model", nargs="?" if call is chat_command else None,
+        p.add_argument("model", nargs="?" if call in (chat_command, harness_command, start_command) else None,
                        help="a name from sparecore list, or a .gguf file")
         p.add_argument("--port", type=int, default=8080)
         p.add_argument("--ctx", type=int, help="context length in tokens; coding agents need 16384 or more")
@@ -946,6 +1253,7 @@ def parser():
         p.add_argument("--force", action="store_true", help="start even when it does not seem to fit")
         p.add_argument("--dry-run", action="store_true", help="show the settings it would use, then stop")
         p.set_defaults(call=call)
+    sub.add_parser("help", help="every command, one line each").set_defaults(call=show_commands)
     sub.add_parser("list", help="models and whether they fit this PC").set_defaults(call=show_list)
     p = sub.add_parser("status", help="memory, GPU, disk and the biggest programs")
     p.add_argument("--watch", action="store_true", help="refresh until Ctrl+C")
@@ -980,11 +1288,11 @@ def main(argv=None):
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(errors="replace")   # a console that cannot print a character
     args, rest = parser().parse_known_args(argv)
-    if rest and args.call not in (run, chat_command):
+    if rest and args.call not in (run, chat_command, harness_command, start_command):
         parser().error(f"unknown option {rest[0]}")
     args.rest = rest   # openai_server.py's own options (--api-key, --model-id, ...)
     try:
-        if args.call in (run, chat_command, choose):
+        if args.call in (run, chat_command, harness_command, start_command, show_commands):
             update_notice()
         args.call(args)
     except (Stop, hf_download.DownloadError) as stop:

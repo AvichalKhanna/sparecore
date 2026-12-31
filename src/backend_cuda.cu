@@ -5287,6 +5287,75 @@ extern "C" void coli_cuda_host_unregister(void *p) {
     if (!p) return;
     if (cudaHostUnregister(p) != cudaSuccess) (void)cudaGetLastError();
 }
+/* mine (MINE_PFG overlap): a prompt chunk's expert weights uploaded on a copy stream of their own
+ * while the default stream computes the expert before. The copy stream does not block with the
+ * legacy stream (cudaStreamNonBlocking); events order the two: an expert's kernels wait for its
+ * upload (coli_cuda_pfgx_gate), an upload into a staging slot waits for the kernels that read that
+ * slot before (coli_cuda_pfgx_release), and the host learns a pinned source may be reused
+ * (coli_cuda_pfgx_sent). Slots 0..COLI_PFGX_SLOTS-1. */
+#define COLI_PFGX_SLOTS 8
+struct PfgX { cudaStream_t cs; cudaEvent_t up[COLI_PFGX_SLOTS], rel[COLI_PFGX_SLOTS]; int ready; };
+static PfgX g_pfgx[16];
+static PfgX *pfgx(int device) {
+    if (device < 0 || device >= 16) return nullptr;
+    DeviceContext *ctx = find_ctx(device);
+    if (!select_ctx(ctx)) return nullptr;
+    PfgX *x = &g_pfgx[device];
+    if (x->ready) return x->ready > 0 ? x : nullptr;
+    x->ready = -1;
+    if (cudaStreamCreateWithFlags(&x->cs, cudaStreamNonBlocking) != cudaSuccess) { (void)cudaGetLastError(); return nullptr; }
+    for (int i = 0; i < COLI_PFGX_SLOTS; i++)
+        if (cudaEventCreateWithFlags(&x->up[i], cudaEventDisableTiming) != cudaSuccess ||
+            cudaEventCreateWithFlags(&x->rel[i], cudaEventDisableTiming) != cudaSuccess) { (void)cudaGetLastError(); return nullptr; }
+    x->ready = 1;
+    return x;
+}
+/* coli_cuda_tensor_upload_at on the copy stream: returns once the copy is queued; `weights` must
+ * stay as it is (and should be page-locked, or the copy is not asynchronous) until
+ * coli_cuda_pfgx_sent(device, slot) after the coli_cuda_pfgx_mark that follows. */
+extern "C" int coli_cuda_pfgx_upload(ColiCudaTensor **tensor, void *dev, size_t cap, const void *weights,
+                                     int fmt, int I, int O, int device) {
+    if (!tensor || *tensor || !dev || !weights || O < 1) return 0;
+    PfgX *x = pfgx(device);
+    DeviceContext *ctx = find_ctx(device);
+    size_t rb = bd_file_row_bytes(fmt, I);
+    if (!x || !rb || !bd_table(ctx)) return 0;
+    size_t rw = (rb + 3) / 4, pitch = rw * 4;
+    if (pitch * (size_t)O > cap) return 0;
+    ColiCudaTensor *t = static_cast<ColiCudaTensor *>(std::calloc(1, sizeof(*t)));
+    if (!t) return 0;
+    t->fmt = fmt; t->I = I; t->O = O; t->device = device; t->ng = 1;
+    t->row_words = (int)rw; t->weight_bytes = pitch * (size_t)O;
+    t->weights = dev; t->weights_owned = 0;
+    int ok = pitch == rb
+        ? cuda_ok(cudaMemcpyAsync(dev, weights, rb * (size_t)O, cudaMemcpyHostToDevice, x->cs), "pfgx upload")
+        : cuda_ok(cudaMemsetAsync(dev, 0, t->weight_bytes, x->cs), "pfgx padding") &&
+          cuda_ok(cudaMemcpy2DAsync(dev, pitch, weights, rb, rb, (size_t)O, cudaMemcpyHostToDevice, x->cs), "pfgx upload");
+    if (!ok) { std::free(t); return 0; }
+    *tensor = t;
+    return 1;
+}
+/* the uploads queued so far into slot: marked (an event on the copy stream) */
+extern "C" int coli_cuda_pfgx_mark(int device, int slot) {
+    PfgX *x = pfgx(device);
+    return x && slot >= 0 && slot < COLI_PFGX_SLOTS && cuda_ok(cudaEventRecord(x->up[slot], x->cs), "pfgx mark");
+}
+/* the default stream's next kernels wait for slot's uploads */
+extern "C" int coli_cuda_pfgx_gate(int device, int slot) {
+    PfgX *x = pfgx(device);
+    return x && slot >= 0 && slot < COLI_PFGX_SLOTS && cuda_ok(cudaStreamWaitEvent(0, x->up[slot], 0), "pfgx gate");
+}
+/* slot's kernels queued on the default stream: the copy stream's next uploads wait for them */
+extern "C" int coli_cuda_pfgx_release(int device, int slot) {
+    PfgX *x = pfgx(device);
+    return x && slot >= 0 && slot < COLI_PFGX_SLOTS && cuda_ok(cudaEventRecord(x->rel[slot], 0), "pfgx release") &&
+           cuda_ok(cudaStreamWaitEvent(x->cs, x->rel[slot], 0), "pfgx release wait");
+}
+/* the host waits until slot's uploads have read their source (it may be overwritten then) */
+extern "C" int coli_cuda_pfgx_sent(int device, int slot) {
+    PfgX *x = pfgx(device);
+    return x && slot >= 0 && slot < COLI_PFGX_SLOTS && cuda_ok(cudaEventSynchronize(x->up[slot]), "pfgx sent");
+}
 /* mine (MINE_ZGPU): RAM the device's kernels read in place over the bus (zero-copy). Page-locked
  * and mapped into the device's address space; coli_cuda_host_unregister undoes it. */
 extern "C" int coli_cuda_host_register_mapped(void *p, size_t bytes) {

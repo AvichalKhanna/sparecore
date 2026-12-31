@@ -1,0 +1,8 @@
+{
+  "name": "exec-core-js",
+  "private": true,
+  "description": "exec-core's slide writer (PptxGenJS)",
+  "dependencies": {
+    "pptxgenjs": "^3.12.0"
+  }
+}

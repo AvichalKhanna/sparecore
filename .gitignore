@@ -1,3 +1,9 @@
 build/
 dist/
 __pycache__/
+exec-core/target/
+exec-core/js/node_modules/
+home/
+build_e/
+*.log
+tools_dev/

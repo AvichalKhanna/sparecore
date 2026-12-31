@@ -35,7 +35,19 @@
  * checkpoints used at once the deeper. A chain's shallowest checkpoint (where its system prompt
  * ends: what every new conversation on it takes) is used whenever the chain is, so it goes last
  * while its chain is in use. A save whose chain and state the budget cannot hold is refused before
- * it evicts anything, and a save that fails takes back the blocks it added. */
+ * it evicts anything, and a save that fails takes back the blocks it added.
+ *
+ * SSD TIER (COLI_PREFIX_SSD_MB > 0, coli_ps_disk_open). On a small machine the RAM budget is tens of
+ * MiB: a 7,432-token system prompt of Qwen3.6 (about 150 MiB of rows and 60 MiB of DeltaNet state)
+ * never fitted, and every new conversation read it again (101 s on a GTX 1650 laptop). With the
+ * tier, an entry the RAM must give up is written to its own file in the tier's folder and its RAM
+ * freed (coli_ps_spill_one), the least recently used first; its tokens and place in the chain stay,
+ * so a lookup finds it as before. A hit reads a block's rows from its file straight into the cache,
+ * and brings a checkpoint's state back into RAM (the engine's st_read). The tier has its own budget:
+ * past it the least recently used entry on disk goes, as the RAM's did. A block on disk keeps its
+ * chain whole, so blocks others follow can go to disk too (never dropped while followed). Files are
+ * named after the process and removed when their entry goes, at exit, and (for processes no longer
+ * running) when a store opens. The engine hands the store a writer and a reader for its state. */
 #ifndef COLI_PREFIX_STORE_H
 #define COLI_PREFIX_STORE_H
 
@@ -63,6 +75,7 @@ typedef struct {
     int refs;                   /* blocks and checkpoints that follow it */
     uint64_t used;
     int live;
+    uint64_t fid;               /* on disk (rows NULL): its file's number; 0 in RAM */
 } ColiPsBlock;
 
 typedef struct {
@@ -75,6 +88,7 @@ typedef struct {
     size_t bytes;
     uint64_t used;
     int live;
+    uint64_t fid;               /* on disk (trows and state NULL): its file's number; 0 in RAM */
 } ColiPsCkpt;
 
 typedef struct {
@@ -87,6 +101,12 @@ typedef struct {
     size_t bytes, budget;
     uint64_t tick;
     unsigned long long lookups, hits, hit_tokens, saves, blocks_new, evicted;
+    /* the SSD tier (coli_ps_disk_open): off while disk_budget is 0 */
+    char dir[512]; size_t disk_bytes, disk_budget; uint64_t next_fid;
+    int (*st_write)(void *ctx, FILE *f, const void *state);          /* 1 written */
+    void *(*st_read)(void *ctx, FILE *f, size_t state_bytes);        /* NULL failed */
+    void *st_ctx;
+    unsigned long long spilled, disk_loads, disk_dropped;
 } ColiPrefixStore;
 
 /* What a lookup found: P positions (0: nothing), the blocks on the way (depth of them) and the
@@ -144,12 +164,31 @@ static inline void coli_ps_ht_del(ColiPrefixStore *s, uint64_t key, int idx) {
         if (s->ht[i] == idx + 1) { s->ht[i] = -1; return; }
 }
 
+#ifdef _WIN32
+#include <process.h>
+#define coli_ps_getpid() ((unsigned long)_getpid())
+#else
+#include <unistd.h>
+#define coli_ps_getpid() ((unsigned long)getpid())
+#endif
+static inline int coli_ps_disk_on(const ColiPrefixStore *s) { return s->disk_budget > 0; }
+static inline void coli_ps_path(const ColiPrefixStore *s, uint64_t fid, char *out, size_t n) {
+    snprintf(out, n, "%s/colips_%lu_%llu.bin", s->dir, coli_ps_getpid(), (unsigned long long)fid);
+}
+static inline void coli_ps_unlink(const ColiPrefixStore *s, uint64_t fid) {
+    char p[600]; coli_ps_path(s, fid, p, sizeof p); remove(p);
+}
+/* the bytes an entry keeps on disk: what it kept in RAM less its tokens (they stay) */
+static inline size_t coli_ps_blk_disk(const ColiPrefixStore *s, const ColiPsBlock *b) { return b->bytes - (size_t)s->B * sizeof(int); }
+static inline size_t coli_ps_ck_disk(const ColiPsCkpt *c) { return c->bytes - (size_t)c->tail * sizeof(int); }
+
 static inline void coli_ps_block_drop(ColiPrefixStore *s, int i) {
     ColiPsBlock *b = &s->blk[i];
     if (!b->live) return;
     coli_ps_ht_del(s, b->key, i);
     if (b->parent >= 0) s->blk[b->parent].refs--;
-    s->bytes -= b->bytes;
+    if (b->fid) { coli_ps_unlink(s, b->fid); s->disk_bytes -= coli_ps_blk_disk(s, b); s->bytes -= (size_t)s->B * sizeof(int); }
+    else s->bytes -= b->bytes;
     free(b->tok); free(b->rows);
     memset(b, 0, sizeof *b);
 }
@@ -157,7 +196,8 @@ static inline void coli_ps_ckpt_drop(ColiPrefixStore *s, int i) {
     ColiPsCkpt *c = &s->ck[i];
     if (!c->live) return;
     if (c->base >= 0) s->blk[c->base].refs--;
-    s->bytes -= c->bytes;
+    if (c->fid) { coli_ps_unlink(s, c->fid); s->disk_bytes -= coli_ps_ck_disk(c); s->bytes -= (size_t)c->tail * sizeof(int); }
+    else s->bytes -= c->bytes;
     if (c->state && c->state_free) c->state_free(c->state);
     free(c->ttok); free(c->trows);
     memset(c, 0, sizeof *c);
@@ -219,19 +259,78 @@ static inline int coli_ps_parts_hold(const ColiPsPart *parts, int nparts, int n)
     return 1;
 }
 
-/* The oldest entry nothing follows goes (of checkpoints used at once, the deeper); 0 when there is none. */
-static inline int coli_ps_evict_one(ColiPrefixStore *s) {
+/* The oldest entry nothing follows goes (of checkpoints used at once, the deeper); 0 when there is none.
+ * on_disk: 1 only entries on disk (the SSD tier's room), 0 any. */
+static inline int coli_ps_evict_where(ColiPrefixStore *s, int on_disk) {
     int bi = -1, ci = -1, cp = -1; uint64_t bu = UINT64_MAX, cu = UINT64_MAX;
     for (int i = 0; i < s->nck; i++) {
         const ColiPsCkpt *c = &s->ck[i];
         const int P = c->depth * s->B + c->tail;
+        if (on_disk && !c->fid) continue;
         if (c->live && (c->used < cu || (c->used == cu && P > cp))) { cu = c->used; ci = i; cp = P; }
     }
-    for (int i = 0; i < s->nblk; i++) if (s->blk[i].live && !s->blk[i].refs && s->blk[i].used < bu) { bu = s->blk[i].used; bi = i; }
+    for (int i = 0; i < s->nblk; i++)
+        if (s->blk[i].live && !s->blk[i].refs && (!on_disk || s->blk[i].fid) && s->blk[i].used < bu) { bu = s->blk[i].used; bi = i; }
     if (ci < 0 && bi < 0) return 0;
     if (ci >= 0 && (bi < 0 || cu <= bu)) coli_ps_ckpt_drop(s, ci); else coli_ps_block_drop(s, bi);
     s->evicted++;
+    if (on_disk) s->disk_dropped++;
     return 1;
+}
+static inline int coli_ps_evict_one(ColiPrefixStore *s) { return coli_ps_evict_where(s, 0); }
+
+/* room on disk for `need` more bytes; 0 when the tier cannot hold them */
+static inline int coli_ps_disk_room(ColiPrefixStore *s, size_t need) {
+    if (need > s->disk_budget) return 0;
+    while (s->disk_bytes + need > s->disk_budget) if (!coli_ps_evict_where(s, 1)) return 0;
+    return 1;
+}
+/* The least recently used entry in RAM to its file (of checkpoints used at once, the deeper), its RAM
+ * freed; 0 when nothing in RAM can go (or the disk refuses). A block others follow may go: the chain
+ * stays whole. */
+static inline int coli_ps_spill_one(ColiPrefixStore *s) {
+    if (!coli_ps_disk_on(s)) return 0;
+    for (int tries = 0; tries < 4; tries++) {
+        int bi = -1, ci = -1, cp = -1; uint64_t bu = UINT64_MAX, cu = UINT64_MAX;
+        for (int i = 0; i < s->nck; i++) {
+            const ColiPsCkpt *c = &s->ck[i];
+            const int P = c->depth * s->B + c->tail;
+            if (c->live && !c->fid && c->state && s->st_write && (c->used < cu || (c->used == cu && P > cp))) { cu = c->used; ci = i; cp = P; }
+        }
+        for (int i = 0; i < s->nblk; i++) if (s->blk[i].live && !s->blk[i].fid && s->blk[i].used < bu) { bu = s->blk[i].used; bi = i; }
+        if (ci < 0 && bi < 0) return 0;
+        const int is_ck = ci >= 0 && (bi < 0 || cu <= bu);
+        const size_t need = is_ck ? coli_ps_ck_disk(&s->ck[ci]) : coli_ps_blk_disk(s, &s->blk[bi]);
+        if (!coli_ps_disk_room(s, need)) return 0;
+        /* the room may have dropped entries on disk only: the chosen one is in RAM, still live */
+        const uint64_t fid = ++s->next_fid;
+        char path[600]; coli_ps_path(s, fid, path, sizeof path);
+        FILE *f = fopen(path, "wb");
+        if (!f) return 0;
+        int ok;
+        if (is_ck) {
+            ColiPsCkpt *c = &s->ck[ci];
+            const size_t tb = c->bytes - (size_t)c->tail * sizeof(int) - c->state_bytes;
+            ok = (!tb || fwrite(c->trows, 1, tb, f) == tb) && s->st_write(s->st_ctx, f, c->state);
+            ok = (fclose(f) == 0) && ok;
+            if (!ok) { remove(path); return 0; }
+            free(c->trows); c->trows = NULL;
+            if (c->state_free) c->state_free(c->state);
+            c->state = NULL; c->fid = fid;
+            s->bytes -= coli_ps_ck_disk(c); s->disk_bytes += coli_ps_ck_disk(c);
+        } else {
+            ColiPsBlock *b = &s->blk[bi];
+            const size_t rb = coli_ps_blk_disk(s, b);
+            ok = fwrite(b->rows, 1, rb, f) == rb;
+            ok = (fclose(f) == 0) && ok;
+            if (!ok) { remove(path); return 0; }
+            free(b->rows); b->rows = NULL; b->fid = fid;
+            s->bytes -= rb; s->disk_bytes += rb;
+        }
+        s->spilled++;
+        return 1;
+    }
+    return 0;
 }
 /* room for `need` more bytes: the budget, and the free RAM's floor (*avail_mb < 0: not known), which
  * the bytes evicted raise and the `need` granted lowers, so it holds across a whole save */
@@ -242,7 +341,7 @@ static inline int coli_ps_room(ColiPrefixStore *s, size_t need, double *avail_mb
         if (!over && *avail_mb >= 0 && *avail_mb - (double)need / 1048576.0 < floor_mb) over = 2;
         if (!over) { if (*avail_mb >= 0) *avail_mb -= (double)need / 1048576.0; return 1; }
         size_t before = s->bytes;
-        if (!coli_ps_evict_one(s)) return 0;
+        if (!coli_ps_spill_one(s) && !coli_ps_evict_one(s)) return 0;
         if (*avail_mb >= 0) *avail_mb += (double)(before - s->bytes) / 1048576.0;
     }
 }
@@ -310,9 +409,49 @@ static inline int coli_ps_lookup(ColiPrefixStore *s, const int *ids, int n, int 
 /* The rows of a hit into the parts (positions [0, P)), but the whole blocks below `keep`: the
  * engine says the parts hold those positions' rows already (the slot's record shares them with the
  * prompt). Its checkpoint's state, NULL for blocks alone. The parts must hold P rows. */
+/* a checkpoint on disk back into RAM (its rows past the blocks and its state); 0 when it cannot be read */
+static inline int coli_ps_ck_unspill(ColiPrefixStore *s, int ci) {
+    ColiPsCkpt *c = &s->ck[ci];
+    if (!c->fid) return 1;
+    if (!s->st_read) return 0;
+    char path[600]; coli_ps_path(s, c->fid, path, sizeof path);
+    FILE *f = fopen(path, "rb");
+    if (!f) return 0;
+    const size_t tb = c->bytes - (size_t)c->tail * sizeof(int) - c->state_bytes;
+    void *tr = tb ? malloc(tb) : NULL;
+    int ok = !tb || (tr && fread(tr, 1, tb, f) == tb);
+    void *st = ok ? s->st_read(s->st_ctx, f, c->state_bytes) : NULL;
+    fclose(f);
+    if (!st) { free(tr); return 0; }
+    remove(path);
+    c->trows = tr; c->state = st; c->fid = 0;
+    s->disk_bytes -= coli_ps_ck_disk(c); s->bytes += coli_ps_ck_disk(c);
+    s->disk_loads++;
+    return 1;
+}
+/* 1 when every entry of the hit can be read (its checkpoint brought back to RAM first); 0: none of it
+ * was put anywhere, the engine reads the prompt */
+static inline int coli_ps_load_ready(ColiPrefixStore *s, const ColiPsHit *h) {
+    if (h->ck >= 0 && !coli_ps_ck_unspill(s, h->ck)) return 0;
+    return 1;
+}
 static inline void *coli_ps_load_from(ColiPrefixStore *s, const ColiPsHit *h, const ColiPsPart *parts, int nparts, int keep) {
-    for (int k = keep > 0 ? keep / s->B : 0; k < h->depth; k++)
-        coli_ps_rows(parts, nparts, k * s->B, s->B, (char *)s->blk[h->path[k]].rows, 0);
+    char *tmp = NULL;
+    for (int k = keep > 0 ? keep / s->B : 0; k < h->depth; k++) {
+        const ColiPsBlock *b = &s->blk[h->path[k]];
+        if (b->fid) {   /* from its file (coli_ps_load_ready made sure of the checkpoint; a block that cannot be read is a zero row: never, the files are ours) */
+            const size_t rb = coli_ps_blk_disk(s, b);
+            if (!tmp) tmp = (char *)malloc(s->blk_bytes);
+            char path[600]; coli_ps_path(s, b->fid, path, sizeof path);
+            FILE *f = tmp ? fopen(path, "rb") : NULL;
+            const int ok = f && fread(tmp, 1, rb, f) == rb;
+            if (f) fclose(f);
+            if (ok) coli_ps_rows(parts, nparts, k * s->B, s->B, tmp, 0);
+            else fprintf(stderr, "[PREFIX] SSD tier: block %d could not be read back\n", h->path[k]);
+            s->disk_loads++;
+        } else coli_ps_rows(parts, nparts, k * s->B, s->B, (char *)b->rows, 0);
+    }
+    free(tmp);
     s->hits++; s->hit_tokens += (unsigned long long)h->P;
     if (h->ck < 0) return NULL;
     const ColiPsCkpt *c = &s->ck[h->ck];
@@ -334,6 +473,15 @@ static inline void coli_ps_unwind(ColiPrefixStore *s, int cur, int n) {
     while (n-- > 0 && cur >= 0) { const int p = s->blk[cur].parent; coli_ps_block_drop(s, cur); cur = p; }
 }
 
+/* whether a save of P positions (and a state) can be held: within the RAM budget, or with the SSD tier,
+ * its state and a block in RAM and the rest within the two budgets */
+static inline int coli_disk_ok_cost(const ColiPrefixStore *s, const ColiPsPart *parts, int nparts, int P, size_t state_bytes, int with_state) {
+    const size_t cost = coli_ps_cost(parts, nparts, with_state ? P : P / s->B * s->B, state_bytes);
+    if (cost <= s->budget) return 1;
+    if (!coli_ps_disk_on(s)) return 0;
+    const size_t tail = coli_ps_span(parts, nparts, s->B);
+    return state_bytes + 2 * tail <= s->budget && cost <= s->budget + s->disk_budget;
+}
 /* Keep ids[0, P) with the parts' rows of those positions and, when state is not NULL, a checkpoint
  * at P (the store owns state from here on, and frees it if it cannot keep it). Whole blocks the
  * store has already are not copied again; a checkpoint at the same prefix is replaced. 1 when kept;
@@ -344,7 +492,7 @@ static inline void coli_ps_unwind(ColiPrefixStore *s, int cur, int n) {
 static inline int coli_ps_save(ColiPrefixStore *s, const int *ids, int P, const ColiPsPart *parts, int nparts,
                                void *state, size_t state_bytes, void (*state_free)(void *), double avail_mb) {
     if (!s->on || P < 1 || !coli_ps_parts_hold(parts, nparts, P) || !coli_ps_layout(s, parts, nparts) ||
-        coli_ps_cost(parts, nparts, state ? P : P / s->B * s->B, state ? state_bytes : 0) > s->budget) {
+        (coli_disk_ok_cost(s, parts, nparts, P, state ? state_bytes : 0, state != NULL) == 0)) {
         if (state && state_free) state_free(state);
         return 0;
     }
@@ -492,6 +640,84 @@ static inline void coli_ps_report(const ColiPrefixStore *s) {
     fprintf(stderr, "[PREFIX] store: %llu lookups, %llu from the store (%llu prompt tokens not read again); %.1f MiB in %d blocks "
                     "and %d checkpoints, %llu evicted\n", s->lookups, s->hits, s->hit_tokens,
             s->bytes / 1048576.0, coli_ps_live_blocks(s), coli_ps_live_ckpts(s), s->evicted);
+    if (coli_ps_disk_on(s))
+        fprintf(stderr, "[PREFIX] SSD tier: %.1f of %zu MiB on disk, %llu entries moved there, %llu read back, %llu dropped\n",
+                s->disk_bytes / 1048576.0, s->disk_budget >> 20, s->spilled, s->disk_loads, s->disk_dropped);
+}
+
+/* Every file of the tier's processes that are no longer running, removed (a crash leaves them) */
+#ifdef _WIN32
+#include <windows.h>
+static inline int coli_ps_pid_alive(unsigned long pid) {
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, (DWORD)pid);
+    if (!h) return 0;
+    DWORD code = 0; int alive = GetExitCodeProcess(h, &code) && code == STILL_ACTIVE;
+    CloseHandle(h); return alive;
+}
+static inline void coli_ps_sweep(const char *dir) {
+    char pat[600]; snprintf(pat, sizeof pat, "%s/colips_*.bin", dir);
+    WIN32_FIND_DATAA fd; HANDLE h = FindFirstFileA(pat, &fd);
+    if (h == INVALID_HANDLE_VALUE) return;
+    do {
+        unsigned long pid = strtoul(fd.cFileName + 7, NULL, 10);
+        if (pid && pid != coli_ps_getpid() && !coli_ps_pid_alive(pid)) {
+            char p[900]; snprintf(p, sizeof p, "%s/%s", dir, fd.cFileName); remove(p);
+        }
+    } while (FindNextFileA(h, &fd));
+    FindClose(h);
+}
+static inline double coli_ps_disk_free_mb(const char *dir) {
+    ULARGE_INTEGER fr; return GetDiskFreeSpaceExA(dir, &fr, NULL, NULL) ? (double)fr.QuadPart / 1048576.0 : -1;
+}
+#else
+#include <dirent.h>
+#include <signal.h>
+#include <sys/statvfs.h>
+static inline void coli_ps_sweep(const char *dir) {
+    DIR *d = opendir(dir); if (!d) return;
+    struct dirent *e;
+    while ((e = readdir(d))) {
+        if (strncmp(e->d_name, "colips_", 7)) continue;
+        unsigned long pid = strtoul(e->d_name + 7, NULL, 10);
+        if (pid && pid != coli_ps_getpid() && kill((pid_t)pid, 0) != 0) {
+            char p[900]; snprintf(p, sizeof p, "%s/%s", dir, e->d_name); remove(p);
+        }
+    }
+    closedir(d);
+}
+static inline double coli_ps_disk_free_mb(const char *dir) {
+    struct statvfs v; return statvfs(dir, &v) == 0 ? (double)v.f_bavail * v.f_frsize / 1048576.0 : -1;
+}
+#endif
+/* this process's files, removed at exit */
+static ColiPrefixStore *g_coli_ps_disk_owner;
+static inline void coli_ps_disk_atexit(void) {
+    ColiPrefixStore *s = g_coli_ps_disk_owner;
+    if (!s) return;
+    for (int i = 0; i < s->nblk; i++) if (s->blk[i].live && s->blk[i].fid) coli_ps_unlink(s, s->blk[i].fid);
+    for (int i = 0; i < s->nck; i++) if (s->ck[i].live && s->ck[i].fid) coli_ps_unlink(s, s->ck[i].fid);
+}
+/* The SSD tier: COLI_PREFIX_SSD_MB its budget (unset: 2048, but never more than half the folder's
+ * drive has free less 1 GiB; 0 off), COLI_PREFIX_SSD_DIR its folder (unset: dflt_dir). The engine's
+ * writer and reader for a checkpoint's state; without them only blocks go to disk. */
+static inline void coli_ps_disk_open(ColiPrefixStore *s, const char *dflt_dir,
+                                     int (*st_write)(void *, FILE *, const void *),
+                                     void *(*st_read)(void *, FILE *, size_t), void *st_ctx) {
+    if (!s->on) return;
+    const char *mb = getenv("COLI_PREFIX_SSD_MB"), *dir = getenv("COLI_PREFIX_SSD_DIR");
+    if (!dir || !*dir) dir = dflt_dir;
+    if (!dir || !*dir) return;
+    snprintf(s->dir, sizeof s->dir, "%s", dir);
+    double want = mb && *mb ? atof(mb) : 2048.0;
+    const double fr = coli_ps_disk_free_mb(s->dir);
+    if (!(mb && *mb) && fr >= 0) { const double cap = fr / 2 - 1024.0; if (want > cap) want = cap; }
+    if (want < 64) { if (want > 0 || !(mb && *mb)) fprintf(stderr, "[PREFIX] SSD tier off: %.0f MiB free in %s\n", fr, s->dir); return; }
+    coli_ps_sweep(s->dir);
+    s->disk_budget = (size_t)want << 20;
+    s->st_write = st_write; s->st_read = st_read; s->st_ctx = st_ctx;
+    g_coli_ps_disk_owner = s; atexit(coli_ps_disk_atexit);
+    fprintf(stderr, "[PREFIX] SSD tier: up to %zu MiB in %s for what the RAM cannot keep (COLI_PREFIX_SSD_MB=0 off)\n",
+            s->disk_budget >> 20, s->dir);
 }
 
 #endif /* COLI_PREFIX_STORE_H */

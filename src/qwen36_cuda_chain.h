@@ -161,6 +161,10 @@ typedef struct {
 } Q36CChain;
 
 static int g_cuda_chain = 0;     /* COLI_CUDA_CHAIN asked for it and the chain is up */
+/* mine: 1 while the chain runs the paged KV (SPARECORE_KV_PAGED, q36cc_paged_auto): the one KV copy on the device
+ * (as MINE_KVDEV), packed (as MINE_KVQ) with Quest's page selection (as MINE_QUEST). One chain a process: the
+ * paged KV needs a single conversation slot (q36cc_kvdev), so a global serves the host's code too. */
+static int g_q36cc_paged = 0;
 static Q36CChain *q36cc_of(Model *m) { return (Q36CChain *)m->cchain; }
 static int q36cc_dm_able(Q36CChain *ch, Model *m);
 static void q36cc_set_permissions(Q36CChain *ch, unsigned mask) {
@@ -387,11 +391,15 @@ static int mine_kvdev_log(void) {
     if (on < 0) { const char *e = getenv("MINE_KVDEV_LOG"); on = e && *e == '1'; }
     return on;
 }
+/* what the one device copy needs besides being asked for (MINE_KVDEV, or the paged KV) */
+static int q36cc_kvdev_able(const Q36CChain *ch, const Model *m) {
+    if (!ch || !ch->ok || ch->failed || !ch->kv_host) return 0;
+    return q36cc_kvh() && q36_kv16() && !m->kv_ring && !m->c.win_layer && g_q36_mux_slots == 1 && !g_pilot && !g_q36_mtp.on;
+}
 static int q36cc_kvdev(const Q36CChain *ch, const Model *m) {
-    if (!mine_kvdev_env() || !ch || !ch->ok || ch->failed || !ch->kv_host) return 0;
-    if (!q36cc_kvh() || !q36_kv16() || m->kv_ring || m->c.win_layer || g_q36_mux_slots != 1 || g_pilot || g_q36_mtp.on) return 0;
+    if (!(mine_kvdev_env() || g_q36cc_paged) || !q36cc_kvdev_able(ch, m)) return 0;
     static int said;
-    if (!said) {
+    if (!said && !g_q36cc_paged) {
         said = 1;
         fprintf(stderr, "[mine] KVDEV: one KV cache, on the device; the host's copy is filled only when the host reads it "
                         "(MINE_KVDEV=0: both)\n");
@@ -425,18 +433,28 @@ static int mine_quest_pages(void) {   /* the budget in pages */
     if (b < 0) { const char *e = getenv("MINE_QUEST_TOK"); int t = e ? atoi(e) : 2048; if (t < 256) t = 256; b = t / mine_quest_page(); }
     return b;
 }
+/* the paged KV's packed format (SPARECORE_KV_PAGED_Q): 8 int8 by default (+0.8% perplexity on Qwen3-Coder-30B at 10K,
+ * LOG.md 2026-12-13), or 44 / 35 / 34 as MINE_KVQ */
+static int q36cc_paged_q(void) {
+    static int v = -1;
+    if (v < 0) { const char *e = getenv("SPARECORE_KV_PAGED_Q"); v = e && *e ? atoi(e) : 8; if (v != 8 && v != 35 && v != 44 && v != 34) v = 8; }
+    return v;
+}
+/* the packed format in force: MINE_KVQ's (always on), or the paged KV's while it runs; 0 none */
+static int q36cc_kvq_mode(void) { const int v = mine_kvq_env(); return v ? v : g_q36cc_paged ? q36cc_paged_q() : 0; }
+static int q36cc_quest_on(void) { return mine_quest_env() || g_q36cc_paged; }
 static int q36cc_kvq_cbb(int mode, int isv, int hd) { return mode == 8 ? hd : (isv ? mode == 35 : mode == 34) ? 3 * hd / 8 : hd / 2; }
 static int q36cc_kvq_sg(int mode, int hd) { return mode == 8 ? 1 : hd / 32; }   /* scales a row (mine_kvq.cuh: mkq_sg) */
 static size_t q36cc_kvq_bytes(int mode, int isv, int KV, int rows, int hd) { return (size_t)KV * rows * (q36cc_kvq_cbb(mode, isv, hd) + 4 * q36cc_kvq_sg(mode, hd)); }
 static int q36cc_kvq(const Q36CChain *ch, const Model *m) {
-    const int mode = mine_kvq_env();
+    const int mode = q36cc_kvq_mode();
     if (!mode || !q36cc_kvdev(ch, m) || !cc_mine_kvq_ready()) return 0;
     const Cfg *c = &m->c; const int hd = c->k_head_dim, KV = c->kv_heads;
     if (KV < 1 || c->q_heads % KV || c->head_dim != hd || (hd != 64 && hd != 128 && hd != 256)) return 0;
     const int G = c->q_heads / KV;
     if (G != 1 && G != 2 && G != 4 && G != 8 && G != 16) return 0;
     static int said;
-    if (!said) {
+    if (!said && mine_kvq_env()) {   /* the paged KV says its own line when it takes over */
         said = 1;
         double b = (double)(q36cc_kvq_cbb(mode, 0, hd) + q36cc_kvq_cbb(mode, 1, hd) + 8 * q36cc_kvq_sg(mode, hd)), f = 4.0 * hd;
         fprintf(stderr, "[mine] KVQ %d: the KV cache %s, %.0f bytes a position and head against %.0f in float16 (%.2fx)%s\n",
@@ -445,7 +463,7 @@ static int q36cc_kvq(const Q36CChain *ch, const Model *m) {
     }
     return mode;
 }
-static int q36cc_quest(const Q36CChain *ch, const Model *m) { return mine_quest_env() && q36cc_kvq(ch, m); }
+static int q36cc_quest(const Q36CChain *ch, const Model *m) { return q36cc_quest_on() && q36cc_kvq(ch, m); }
 /* kq_sk/kq_sv at `rows` positions (float16, the mirror's layout) */
 static int q36cc_kvq_scratch(Q36CChain *ch, const Model *m, int rows) {
     if (ch->kq_sk && ch->kq_scap >= rows) return 1;
@@ -457,7 +475,7 @@ static int q36cc_kvq_scratch(Q36CChain *ch, const Model *m, int rows) {
 }
 static CcKvq q36cc_kvq_p(const Model *m, int op, int isv, int cap, int t0, int n) {
     CcKvq p; memset(&p, 0, sizeof p);
-    p.op = op; p.mode = mine_kvq_env(); p.isv = isv; p.KVH = m->c.kv_heads; p.hd = m->c.k_head_dim;
+    p.op = op; p.mode = q36cc_kvq_mode(); p.isv = isv; p.KVH = m->c.kv_heads; p.hd = m->c.k_head_dim;
     p.cap = cap; p.t0 = t0; p.n = n; p.page = mine_quest_page(); p.budget_pages = mine_quest_pages();
     return p;
 }
@@ -502,7 +520,7 @@ static int q36cc_kvq_deq(Q36CChain *ch, Model *m, int i, int t0, int n) {
 /* every attention layer's packed mirrors at `cap` positions, their valid rows kept (copied on the device), the page
  * summaries rebuilt. 0 when the card would not hold them (the caller's loss). */
 static int q36cc_kvq_mirror(Q36CChain *ch, Model *m, int cap) {
-    Cfg *c = &m->c; const int KV = c->kv_heads, hd = c->k_head_dim, mode = mine_kvq_env(), page = mine_quest_page();
+    Cfg *c = &m->c; const int KV = c->kv_heads, hd = c->k_head_dim, mode = q36cc_kvq_mode(), page = mine_quest_page();
     const int quest = q36cc_quest(ch, m) && cap % page == 0;
     for (int i = 0; i < c->n_layers; i++) {
         if (!c->is_attn[i]) continue;
@@ -606,10 +624,10 @@ static int q36cc_attn_wc(CcBuf *q, CcBuf *kc, CcBuf *vc, CcBuf *o, CcBuf *gate, 
 static size_t q36cc_mirror_at(Model *m, int ctx) {
     Cfg *c = &m->c;
     if (ctx < 1) return 0;
-    if (mine_kvq_env() && mine_kvdev_env() && cc_mine_kvq_ready() && !c->win_layer) {   /* MINE_KVQ: packed (+ Quest's summaries) */
-        const int hd = c->k_head_dim, mode = mine_kvq_env();
+    if (q36cc_kvq_mode() && (mine_kvdev_env() || g_q36cc_paged) && cc_mine_kvq_ready() && !c->win_layer) {   /* MINE_KVQ: packed (+ Quest's summaries) */
+        const int hd = c->k_head_dim, mode = q36cc_kvq_mode();
         size_t row = (size_t)c->kv_heads * (q36cc_kvq_cbb(mode, 0, hd) + q36cc_kvq_cbb(mode, 1, hd) + 8 * q36cc_kvq_sg(mode, hd)), kv = 0;
-        if (mine_quest_env()) row += (size_t)c->kv_heads * 2 * hd * 2 / mine_quest_page();
+        if (q36cc_quest_on()) row += (size_t)c->kv_heads * 2 * hd * 2 / mine_quest_page();
         for (int i = 0; i < c->n_layers; i++) if (c->is_attn[i]) kv += row * (size_t)ctx;
         return kv;
     }
@@ -1711,6 +1729,38 @@ static int q36cc_attn_out(Q36CChain *ch, Model *m, int i, int n) {
     }
     return q36cc_mm(ch, ch->t_o[i], &m->L[i].o, ch->ctx, 0, ch->tmp, 0, n);
 }
+/* Q36CC_PROF=1: where a prompt chunk's trunk time goes. At each phase of each layer the frame is
+ * submitted and waited for (prompt chunks of 64 rows or more only; it costs the overlap of the
+ * phases, so the total is slower than without it), and the time since the last cut is added to the
+ * phase's account. The routed experts' host time (moe_ex, MINE_PFG) is left out; it has its own
+ * report. Printed with the prompt's other reports (q36cc_prof_report). */
+enum { QP_ATT_QKV, QP_ATT_CORE, QP_ATT_OUT, QP_DN_PROJ, QP_DN_CORE, QP_DN_OUT, QP_REST, QP_N };
+static double g_qp[QP_N], g_qp_t;
+static long long g_qp_rows;
+static int g_qp_on = -1;
+static int q36cc_frame_begin(Q36CChain *ch);
+static int q36cc_prof_on(void) {
+    if (g_qp_on < 0) { const char *e = getenv("Q36CC_PROF"); g_qp_on = e && *e == '1'; }
+    return g_qp_on;
+}
+static int q36cc_cut(Q36CChain *ch, int b, int ok, int n) {
+    if (!ok || n < 64 || !q36cc_prof_on()) return ok;
+    ok = cc_submit(1) && q36cc_frame_begin(ch);
+    const double t = tm_now();
+    g_qp[b] += t - g_qp_t; g_qp_t = t;
+    return ok;
+}
+static void q36cc_prof_report(FILE *f) {
+    if (!q36cc_prof_on() || !g_qp_rows) return;
+    static const char *nm[QP_N] = {"attention q/k/v", "attention kernel", "attention out", "DeltaNet projections",
+                                   "DeltaNet conv+recurrence", "DeltaNet out", "norms, router, shared expert"};
+    double tot = 0;
+    for (int b = 0; b < QP_N; b++) tot += g_qp[b];
+    fprintf(f, "[prof] prompt trunk on the GPU: %.2f s for %lld rows (phases cut and waited for):\n", tot / 1e3, g_qp_rows);
+    for (int b = 0; b < QP_N; b++)
+        fprintf(f, "[prof]   %-30s %8.2f s  %5.1f%%\n", nm[b], g_qp[b] / 1e3, tot > 0 ? 100.0 * g_qp[b] / tot : 0.0);
+    memset(g_qp, 0, sizeof g_qp); g_qp_rows = 0;
+}
 /* The attention's rows before its cache (q36c_attn_qkv's twin) */
 static int q36cc_attn_qkv(Q36CChain *ch, Model *m, Layer *l, int i, int n) {
     Cfg *c = &m->c;
@@ -1745,7 +1795,7 @@ static int q36cc_attention(Q36CChain *ch, Model *m, Layer *l, int i, int n, int 
     int H = c->q_heads, KV = c->kv_heads, hd = c->head_dim, qdim = c->q_head_dim, kvd = c->k_head_dim;
     int qo = H * qdim, kvo = KV * kvd, gate_dim = qdim > hd ? qdim - hd : 0, ok = 1;
     const int win = c->win_layer && c->win_layer[i] ? c->window : 0;
-    if (!q36cc_attn_qkv(ch, m, l, i, n)) return 0;
+    if (!q36cc_attn_qkv(ch, m, l, i, n) || !q36cc_cut(ch, QP_ATT_QKV, 1, n)) return 0;
     /* the new rows into the device cache, and to the host's */
     size_t ko = (size_t)ch->attn_ord[i] * 2 * ch->rows * kvo;
     CcRegion *rg = malloc(sizeof *rg * (size_t)n * KV);
@@ -1818,9 +1868,9 @@ static int q36cc_attention(Q36CChain *ch, Model *m, Layer *l, int i, int n, int 
                    q36cc_attn_out(ch, m, i, n);
         }
         return ok && q36cc_kvq_deq(ch, m, i, 0, pb + n) &&
-               q36cc_attn_c(ch->q, ch->kq_sk, ch->kq_sv, ch->ctx, ch->q, &a) && q36cc_attn_out(ch, m, i, n);
+               q36cc_attn_c(ch->q, ch->kq_sk, ch->kq_sv, ch->ctx, ch->q, &a) && q36cc_cut(ch, QP_ATT_CORE, 1, n) && q36cc_attn_out(ch, m, i, n);
     }
-    return ok && q36cc_attn_c(ch->q, ch->kc[i], ch->vc[i], ch->ctx, ch->q, &a) && q36cc_attn_out(ch, m, i, n);
+    return ok && q36cc_attn_c(ch->q, ch->kc[i], ch->vc[i], ch->ctx, ch->q, &a) && q36cc_cut(ch, QP_ATT_CORE, 1, n) && q36cc_attn_out(ch, m, i, n);
 }
 /* ns: the chunk's rows a verify copies the state after (rows 0..ns-1, slots c0..): the
  * convolution and the recurrence split into one dispatch per copy, each ending on its
@@ -1880,6 +1930,7 @@ static int q36cc_deltanet(Q36CChain *ch, Model *m, int i, int n, int c0, int ns)
     int ok = q36cc_mm(ch, ch->t_dnp[i], &l->dn_qkv, ch->nrm, 0, ch->qkvz, 0, n) &&
              (!two || q36cc_mm(ch, ch->t_dnz[i], &l->dn_z, ch->nrm, 0, ch->qkvz, z0, n)) &&
              cc_matmul(ch->t_ab[i], ch->nrm, 0, ch->ab, 0, n);
+    ok = q36cc_cut(ch, QP_DN_PROJ, ok, n);
     int rec_off = 0, ring_off = 0;
     const int one = ns > 1 && q36cc_snap_tab(ch, m, i, c0, ns, &rec_off, &ring_off);
     int segs = ns > 1 && !one ? ns : 1;
@@ -1896,7 +1947,7 @@ static int q36cc_deltanet(Q36CChain *ch, Model *m, int i, int n, int c0, int ns)
         ok = cc_dnconv(ch->qkvz, ch->prm, ch->ring[i], ch->cv, cs, &cp) &&
              cc_dnrec(c->dn_kdim, ch->cv, ch->ab, ch->qkvz, ch->rec[i], ch->prm, ch->dny, rs, &rp);
     }
-    return ok && q36cc_mm(ch, ch->t_dno[i], &l->dn_out, ch->dny, 0, ch->tmp, 0, n);
+    return ok && q36cc_cut(ch, QP_DN_CORE, 1, n) && q36cc_mm(ch, ch->t_dno[i], &l->dn_out, ch->dny, 0, ch->tmp, 0, n);
 }
 /* A multiplexed step's rows (ch->mx_rows from c0): q36c_attention_mx's twin */
 static int q36cc_attention_mx(Q36CChain *ch, Model *m, Layer *l, int i, int n, int c0) {
@@ -2096,8 +2147,8 @@ static void q36cc_kv_down_slot(Q36CChain *ch, Model *m, int i, int n, int pb, in
             int pos = ch->mx_rows[s].pos;
             for (int h = 0; h < c->kv_heads; h++) {
                 size_t dst = q36_kv_at(m, i, h, pos), src = (size_t)s * kvo + (size_t)h * c->k_head_dim;
-                q36_kv_put(q->K[i], (int64_t)dst, kv + src, c->k_head_dim);
-                q36_kv_put(q->V[i], (int64_t)dst, kv + (size_t)ch->rows * kvo + src, c->k_head_dim);
+                q36_kv_put(q->K[i], (int64_t)dst, kv + src, c->k_head_dim, i, 0);   /* float16: k8v4 is off with the chain */
+                q36_kv_put(q->V[i], (int64_t)dst, kv + (size_t)ch->rows * kvo + src, c->k_head_dim, i, 1);
             }
             if (R && q->ring_pos) q->ring_pos[pos % R] = pos;
         }
@@ -2127,8 +2178,8 @@ static void q36cc_kv_down_slot(Q36CChain *ch, Model *m, int i, int n, int pb, in
     for (int s = 0; s < n; s++) {
         for (int h = 0; h < c->kv_heads; h++) {
             size_t dst = q36_kv_at(m, i, h, pb + s), src = (size_t)s * kvo + (size_t)h * c->k_head_dim;
-            q36_kv_put(m->K[i], (int64_t)dst, kv + src, c->k_head_dim);
-            q36_kv_put(m->V[i], (int64_t)dst, kv + (size_t)ch->rows * kvo + src, c->k_head_dim);
+            q36_kv_put(m->K[i], (int64_t)dst, kv + src, c->k_head_dim, i, 0);
+            q36_kv_put(m->V[i], (int64_t)dst, kv + (size_t)ch->rows * kvo + src, c->k_head_dim, i, 1);
         }
         if (R && m->ring_pos) m->ring_pos[(pb + s) % R] = pb + s;
     }
@@ -2986,6 +3037,150 @@ static void q36cc_mirror_room(Q36CChain *ch, Model *m, int cap, size_t held) {
     q36cc_room_from_tier(ch, need);
 }
 
+/* ---- mine: the paged KV, taking over by itself (SPARECORE_KV_PAGED) ----------------------------------------------
+ * Below the threshold nothing changes: the exact float16 mirrors, the host's copy of every row, the prompt store and
+ * the system prompt on disk, as before. When a step would reach SPARECORE_KV_PAGED_AT of the context (0.75 of
+ * Q36_MAXT by default; a value above 1 is positions; never under 4096), the chain converts the mirrors it holds and
+ * runs from there with
+ *   - one copy of the KV, the device's (MINE_KVDEV's way): the host's rows are brought current only when something on
+ *     the host reads them (q36cc_kv_sync), so the per-step copy down stops;
+ *   - the rows packed (MINE_KVQ's kernels; int8 by default, SPARECORE_KV_PAGED_Q), about half the float16 bytes;
+ *   - Quest's pages (MINE_QUEST's): 64 positions a page (MINE_QUEST_PAGE) keep the min and max of their keys, and a
+ *     decode step attends over the MINE_QUEST_TOK (2048) positions of the pages whose score bound is highest, the first
+ *     and the last page always among them. A prompt chunk still reads every row (dequantized, exact attention).
+ * A request whose prompt does not continue the held conversation (q36cc_paged_new_request, before any restore) goes
+ * back to the exact mirrors: the host's rows brought current from the packed ones first (dequantized), the mirrors
+ * dropped, and the next step uploads its rows from the host as after any lost mirror.
+ * SPARECORE_KV_PAGED=0 never; =1 from the first step; auto (the default) at the threshold. MINE_KVDEV, MINE_KVQ or
+ * MINE_QUEST set by hand keep their meaning (on from the start) and the switch stays out of their way. */
+static int q36cc_paged_env(void) {   /* -1 never, 0 auto, 1 always */
+    static int v = 2;
+    if (v == 2) {
+        const char *e = getenv("SPARECORE_KV_PAGED");
+        v = !e || !*e || !strcmp(e, "auto") ? 0 : *e == '0' ? -1 : 1;
+    }
+    return v;
+}
+/* the positions from which the paged KV takes over (auto) */
+static int q36cc_paged_at(void) {
+    static int T = -1;
+    if (T < 0) {
+        const char *e = getenv("SPARECORE_KV_PAGED_AT");
+        double f = e && *e ? atof(e) : 0.75;
+        if (f <= 0) f = 0.75;
+        T = f > 1 ? (int)f : (int)(f * qwen36_max_ctx());
+        if (T < 4096) T = 4096;
+    }
+    return T;
+}
+/* whether this chain and model can run the paged KV at all (the kernels' and the one copy's conditions) */
+static int q36cc_paged_able(Q36CChain *ch, Model *m) {
+    if (q36cc_paged_env() < 0 || mine_kvdev_env() || mine_kvq_env() || mine_quest_env()) return 0;
+    if (!q36cc_kvdev_able(ch, m) || !cc_mine_kvq_ready() || ch->mx_rows || ch->conv) return 0;
+    const Cfg *c = &m->c; const int hd = c->k_head_dim, KV = c->kv_heads;
+    if (c->attn_sinks || KV < 1 || c->q_heads % KV || c->head_dim != hd || (hd != 64 && hd != 128 && hd != 256)) return 0;
+    const int G = c->q_heads / KV;
+    return G == 1 || G == 2 || G == 4 || G == 8 || G == 16;
+}
+/* every attention layer's mirrors dropped (the next step's mirror reallocates and uploads from the host) */
+static void q36cc_paged_drop(Q36CChain *ch, Model *m) {
+    for (int i = 0; i < m->c.n_layers; i++) {
+        if (!m->c.is_attn[i]) continue;
+        cc_free(ch->kc[i]); cc_free(ch->vc[i]); ch->kc[i] = ch->vc[i] = NULL;
+        cc_free(ch->ksum[i]); ch->ksum[i] = NULL;
+        ch->kv_valid[i] = 0; ch->kv_rows[i] = 0;
+    }
+    cc_free(ch->kq_sk); cc_free(ch->kq_sv); ch->kq_sk = ch->kq_sv = NULL; ch->kq_scap = 0;
+    ch->cap = 0; ch->snap_valid = 0;
+}
+/* The exact float16 mirrors converted in place to the paged KV, a layer at a time (its packed buffers and page
+ * summaries made from its float16 rows on the device, then its float16 buffers freed: the most the card holds at once
+ * is one layer's both). The host holds every row (the exact mode copied each step down), so a layer that cannot be
+ * converted is no loss: every mirror dropped, the step uploads from the host, still exact. 1 when paged. */
+static int q36cc_paged_on(Q36CChain *ch, Model *m, int reach) {
+    Cfg *c = &m->c; const int KV = c->kv_heads, hd = c->k_head_dim, page = mine_quest_page();
+    q36cc_dm_flush_books(ch, m);
+    if (!cc_finish()) return 0;
+    const int cap = ch->cap;
+    size_t was = q36cc_mirror_held(ch, m);
+    g_q36cc_paged = 1;   /* from here the format helpers answer for the packed mirrors */
+    const int mode = q36cc_kvq_mode();
+    int ok = cap > 0 && cap % page == 0;
+    for (int i = 0; i < c->n_layers && ok; i++) {
+        if (!c->is_attn[i]) continue;
+        CcBuf *ok16 = ch->kc[i], *ov16 = ch->vc[i];
+        const int os = ch->kv_rows[i];
+        int valid = ok16 && ov16 ? ch->kv_valid[i] : 0;
+        if (valid > os) valid = os;
+        if (valid > cap) valid = cap;
+        CcBuf *nk = cc_buf(q36cc_kvq_bytes(mode, 0, KV, cap, hd), CC_DEV), *nv = cc_buf(q36cc_kvq_bytes(mode, 1, KV, cap, hd), CC_DEV);
+        CcBuf *ks = cc_buf((size_t)KV * (cap / page) * 2 * hd * 2, CC_DEV);
+        if (!nk || !nv || !ks) { cc_free(nk); cc_free(nv); cc_free(ks); ok = 0; break; }
+        ch->kc[i] = nk; ch->vc[i] = nv; ch->kv_rows[i] = cap;
+        cc_free(ch->ksum[i]); ch->ksum[i] = ks;
+        /* the float16 rows, [KV][os][hd], into the packed mirrors and their summaries (q36cc_kvq_put's PUT and SUMM) */
+        if (valid > 0)
+            ok = cc_begin() && q36cc_kvq_put(ch, m, i, ok16, ov16, 1, 0, hd, (long long)os * hd, 0, valid) && cc_submit(1);
+        cc_free(ok16); cc_free(ov16);
+        ch->kv_valid[i] = ok ? valid : 0;
+    }
+    ok = ok && q36cc_kvq_scratch(ch, m, cap);   /* a prompt chunk's float16 copy of a layer */
+    if (!ok) {
+        g_q36cc_paged = 0;
+        q36cc_paged_drop(ch, m);
+        fprintf(stderr, "[kvpaged] the paged KV did not fit on the card at %d positions: the KV stays exact (float16)\n", reach);
+        return 0;
+    }
+    /* the host holds every row so far: the exact mode copied each step down (kv_host INT_MAX); the one-copy steps
+     * from here lower it to where they start (q36cc_kv_down_slot) */
+    fprintf(stderr, "[kvpaged] the context reached %d positions (threshold %d of %d): the KV is paged from here -- %s, one copy "
+                    "on the GPU, %d-position pages, a new token reads the best %d positions; %.0f -> %.0f MB on the GPU\n",
+            reach, q36cc_paged_at(), qwen36_max_ctx(), mode == 8 ? "int8" : mode == 44 ? "4-bit keys and values" :
+            mode == 35 ? "4-bit keys, 3-bit values" : "3-bit keys, 4-bit values", page, mine_quest_pages() * page,
+            was / 1e6, (q36cc_mirror_held(ch, m) + 2.0 * cc_bytes(ch->kq_sk)) / 1e6);
+    return 1;
+}
+/* Back to the exact mirrors: the host's rows brought current for every position the device holds (dequantized),
+ * then every mirror dropped; the next step reallocates float16 mirrors and uploads what it needs from the host.
+ * 0 when the rows could not come down (the paged KV stays). */
+static int q36cc_paged_off(Q36CChain *ch, Model *m) {
+    q36cc_dm_flush_books(ch, m);
+    if (!q36cc_kv_sync(ch, m, INT_MAX) || !cc_finish()) {
+        fprintf(stderr, "[kvpaged] the KV rows did not come back to the host: the paged KV stays\n");
+        return 0;
+    }
+    q36cc_paged_drop(ch, m);
+    g_q36cc_paged = 0;
+    for (int i = 0; i < m->c.n_layers; i++) ch->kv_host[i] = INT_MAX;   /* the host's rows are the cache again */
+    fprintf(stderr, "[kvpaged] a new conversation: the KV is exact (float16) again\n");
+    return 1;
+}
+/* Before a step from pos_base over S rows (outside a frame): the paged KV takes over where the step reaches the
+ * threshold (auto) or at once (SPARECORE_KV_PAGED=1). With no mirror yet the flag alone does it: the mirror is then
+ * allocated packed (q36cc_mirror_exact -> q36cc_kvq_mirror). */
+static void q36cc_paged_auto(Q36CChain *ch, Model *m, int pos_base, int S) {
+    if (g_q36cc_paged || !q36cc_paged_able(ch, m)) return;
+    const int reach = pos_base + S;
+    if (q36cc_paged_env() == 0 && reach < q36cc_paged_at()) return;
+    int any = 0;
+    for (int i = 0; i < m->c.n_layers; i++) if (m->c.is_attn[i] && ch->kc[i]) any = 1;
+    if (!any || ch->cap < 1) {
+        q36cc_dm_flush_books(ch, m);
+        q36cc_paged_drop(ch, m);
+        g_q36cc_paged = 1;
+        fprintf(stderr, "[kvpaged] the KV is paged from position %d (int8 unless SPARECORE_KV_PAGED_Q, one copy on the GPU)\n", pos_base);
+        return;
+    }
+    q36cc_paged_on(ch, m, reach);
+}
+/* A request whose prompt does not continue the held conversation (qwen36.c, before any restore reads the host's
+ * rows): the exact mirrors again under auto, so the system prompt on disk and the prompt store work as before. */
+static void q36cc_paged_new_request(Model *m) {
+    Q36CChain *ch = q36cc_of(m);
+    if (!g_q36cc_paged || q36cc_paged_env() != 0 || !ch || !ch->ok || ch->failed) return;
+    q36cc_paged_off(ch, m);
+}
+
 /* Every layer for S rows from host rows xh, the last nlogits rows' logits into `logit`;
  * xh gets the final rows back when want_x. 0 = not taken (nothing on the device
  * changed, or the device was lost and the state rebuilt: the CPU runs the step).
@@ -3008,6 +3203,7 @@ static int q36cc_forward(Model *m, float *xh, int S, int pos_base, FILE *lf, int
         fprintf(stderr, "[chain] qwen36: device memory for a verify's %d copies refused; this verify on the CPU\n", m->snap_rows);
         return 0;
     }
+    if (!ch->mx_rows && !ch->conv) q36cc_paged_auto(ch, m, pos_base, S);   /* mine: the paged KV at its threshold */
     int mirror_ok = 1;   /* a multiplexed step's places are grown (q36cc_mux_step); the held one's to this step's end */
     if (!ch->mx_rows && ch->conv && ch->conv_cur >= 0) {
         q36cc_conv_save(ch);
@@ -3153,6 +3349,7 @@ static int q36cc_forward(Model *m, float *xh, int S, int pos_base, FILE *lf, int
                               * and x's norm in one pass (cc_addnorm) */
         for (int i = 0; i < L && ok; i++) {
             Layer *l = &m->L[i];
+            if (S > 1 && g_q36_ctl) q36_prog_report(pb, n, i, L);   /* mine: the prompt's reading progress (PREFILL) */
 #ifdef MINE_CCW
             g_ccw_layer = i; g_ccw_rows = n; g_ccw_t = ccw_now(); g_ccw_held = n <= Q36CC_DM_ROWS && (pend_v != 0 || g_q36cc_hs_state == 1);
 #endif
@@ -3179,10 +3376,13 @@ static int q36cc_forward(Model *m, float *xh, int S, int pos_base, FILE *lf, int
                 df->on = 0; df = NULL;
             }
             if (!normed) ok = ok && q36cc_norm(ch->x, 0, ch->prm, ch->o_in[i], ch->nrm, 0, n, D, in_eps);
+            if (i == 0 && n >= 64 && q36cc_prof_on()) { g_qp_t = tm_now(); g_qp_rows += n; }
+            ok = q36cc_cut(ch, QP_REST, ok, n);
             if (ch->mx_rows) ok = ok && (c->is_attn[i] ? q36cc_attention_mx(ch, m, l, i, n, c0) :
                                          c->lfm3 ? q36cc_shortconv_mx(ch, m, i, n, c0) : q36cc_deltanet_mx(ch, m, l, i, n, c0));
             else ok = ok && (c->is_attn[i] ? q36cc_attention(ch, m, l, i, n, pb, ordered_books) :
                              c->lfm3 ? q36cc_shortconv(ch, m, i, n, c0, ns) : q36cc_deltanet(ch, m, i, n, c0, ns));
+            ok = q36cc_cut(ch, c->is_attn[i] ? QP_ATT_OUT : QP_DN_OUT, ok, n);
             if (ok && lf) ok = cc_copy(ch->lfd, (size_t)i * 3 * D, ch->tmp, (size_t)(n - 1) * D, D);
             CcEw add = {CC_EW_ADD, n * D, D, 1, 0, 1, 0, 0, 0, 0, 0, 1.f};
             int fused = -1;   /* the branch into x and x's norm in one pass (cc_addnorm): -1 not taken */
@@ -3246,6 +3446,7 @@ static int q36cc_forward(Model *m, float *xh, int S, int pos_base, FILE *lf, int
                 memcpy(cc_ptr(ch->routed), ch->host_routed, (size_t)n * q36_eh(c) * sizeof(float));
                 double t2 = tm_now();
                 tm_add(n, 2, t2 - t1); ch->host_ms += t2 - t1;
+                g_qp_t += t2 - t1;   /* Q36CC_PROF: the routed experts' host time is not the trunk's */
                 ok = ok && q36cc_frame_begin(ch);
                 routed = ch->routed;
             } else if (ok) {

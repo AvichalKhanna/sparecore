@@ -182,6 +182,13 @@ COLI_CUDA_DLLEXPORT int coli_cuda_tensor_overwrite(ColiCudaTensor *tensor, const
  * that predates them, and the tier keeps the host's step. */
 COLI_CUDA_DLLEXPORT int coli_cuda_host_register(void *p, size_t bytes);
 COLI_CUDA_DLLEXPORT void coli_cuda_host_unregister(void *p);
+/* mine (MINE_PFG overlap, backend_cuda.cu): expert weights uploaded on a copy stream while the
+ * default stream computes; events order them. Optional: an older DLL returns 0 (blocking path). */
+COLI_CUDA_DLLEXPORT int coli_cuda_pfgx_upload(ColiCudaTensor **tensor, void *dev, size_t cap, const void *weights, int fmt, int I, int O, int device);
+COLI_CUDA_DLLEXPORT int coli_cuda_pfgx_mark(int device, int slot);
+COLI_CUDA_DLLEXPORT int coli_cuda_pfgx_gate(int device, int slot);
+COLI_CUDA_DLLEXPORT int coli_cuda_pfgx_release(int device, int slot);
+COLI_CUDA_DLLEXPORT int coli_cuda_pfgx_sent(int device, int slot);
 /* mine (MINE_ZGPU): page-locked and mapped, for kernels that read RAM in place; and a GGUF
  * block tensor over such bytes (0 when the rows would need padding). Free with
  * coli_cuda_tensor_free (the bytes stay the caller's). */

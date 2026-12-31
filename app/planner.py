@@ -16,12 +16,13 @@ GPU is left out unless the user asks: it reads the same RAM as the processor, an
 2.1 tokens a second on the processor and 1.7 to 2.1 with Vulkan (measured by the Colibri project).
 """
 import math
+import os
 
 GB, GIB = 1_000_000_000, 1 << 30
 
 ENGINE_GB = 0.62          # what the engine holds beyond its cache once the dense part is on the GPU
 LOAD_GB = 0.2             # what its own count of the dense part has on top of the file's bytes
-RESERVE_GB = 1.0          # left free for the system and other programs, at least
+RESERVE_GB = float(os.environ.get("SPARECORE_RESERVE_GB") or 1.0)   # left free for the system and other programs, at least
 RESERVE_SHARE = 0.08      # of all RAM, on bigger PCs
 METAL_ROOM_GB = 0.25      # a Mac reading the whole model in place: left free beyond the model and the engine
 TIGHT_GB = 0.45           # below this Windows starts paging the cache out (measured)
