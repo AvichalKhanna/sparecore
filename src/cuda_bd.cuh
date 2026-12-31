@@ -1926,9 +1926,12 @@ static inline int bd_glu_launch(float *y, const float *x, const bd_u32 *Wg, cons
         default: return 0;
     }
 }
+#include "sc_gemv_q6k.cuh"
 static int bd_gemv_launch(float *y, const float *x, const bd_u32 *W, const bd_u32 *tab, int fmt, int I, int O, int rowWords, int S,
                           size_t smem_max, int force_float, cudaStream_t st) {
     if (!bd_fmt_ok(fmt) || I % 32 || I % BD_BLK[fmt - 100]) return 0;
+    /* a decode step's Q6_K row: sc_gemv_q6k.cuh (65% of the bandwidth against about 50% here, GTX 1650) */
+    if (!force_float && fmt == 114 && S == 1 && sc_gemv_q6k_launch(y, x, W, (size_t)rowWords * 4, I, O, st)) return 1;
     if (!force_float) switch (fmt - 100) {
 #define BD_I8_CASE(t) case t: return bd_gemv_i8_launch<t>(y, x, W, tab, I, O, rowWords, S, smem_max, st);
         BD_I8_CASE(6) BD_I8_CASE(7) BD_I8_CASE(8) BD_I8_CASE(10) BD_I8_CASE(11) BD_I8_CASE(12) BD_I8_CASE(13) BD_I8_CASE(14) BD_I8_CASE(16) BD_I8_CASE(17)
