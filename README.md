@@ -17,6 +17,14 @@ SpareCore is a free, open source engine that runs large AI models on ordinary la
 
 ⭐ **Good AI shouldn't need an expensive PC. If you agree, star this repo** and help more people find SpareCore.
 
+## New in 0.1.28 (1 January 2027, Windows + NVIDIA)
+
+- **Reads long prompts 3.8× as fast as llama.cpp.** Qwen3.6-35B read a 4,372-token prompt in 19.9 s on a 4 GB laptop GPU. llama.cpp at its best setting took 76.0 s, and SpareCore 0.1.27 took 48.2 s. Writing speed is unchanged.
+- **The context takes up to 3.37× less memory** on the 30B models, with the same answers and speed in our tests, so long chats stay on the graphics card.
+- **A new coding agent screen.** It is full screen, with the input box pinned at the bottom and commands that open in a box over the chat. It also has helpers (sub-agents) for big jobs, a live `/memory` view, and one switch to allow every tool.
+- **One build for GTX 10 to RTX 40 series cards.**
+- **Mac:** the Mac build with these changes comes on **7 January 2027**. [What's coming, with dates](#whats-coming)
+
 ## Install
 
 **Windows:** open PowerShell and paste this:
@@ -25,13 +33,13 @@ SpareCore is a free, open source engine that runs large AI models on ordinary la
 irm https://raw.githubusercontent.com/AvichalKhanna/sparecore/main/install.ps1 | iex
 ```
 
-**Mac with Apple Silicon, or Linux (new, experimental):** open a terminal and paste this. It builds SpareCore on your computer, which takes a minute or two:
+**Mac with Apple Silicon, or Linux (experimental):** open a terminal and paste this. It builds SpareCore on your computer, which takes a minute or two. This is still the previous version (0.1.27): it does not have the faster prompt reading or the smaller context yet. The Mac build with them comes on 7 January 2027, and the same command will then install it.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/AvichalKhanna/sparecore/ports/install.sh | sh
 ```
 
-When the install finishes, SpareCore shows its commands and starts at once with the best model already on your PC (it looks in the usual folders, such as LM Studio's and Downloads, in about a second). With none, it offers a small one. Later, type `sparecore` to see every command, or start chatting:
+When the install finishes, SpareCore shows its commands and starts at once with the best model already on your PC. It looks in the usual folders, such as LM Studio's and Downloads, in about a second. With none on your PC, it offers to download one. Later, type `sparecore` to see every command (or to start the model you used last), or start chatting:
 
 ```
 sparecore chat qwen3.6
@@ -41,7 +49,7 @@ It asks before it downloads the model (12.6 GB).
 
 **You need** about 2.1 GB of free RAM and an SSD with 25.4 GB free for the setup of Qwen3.6, and one of these:
 
-- **Windows** 10 or 11 (64-bit) with an NVIDIA card (GTX 16 series or newer)
+- **Windows** 10 or 11 (64-bit) with an NVIDIA card, GTX 10 series to RTX 40 series, and a recent NVIDIA driver. We tested on a GTX 1650 only; [tell us](https://github.com/AvichalKhanna/sparecore/issues) how other cards do. RTX 50 cards should work through the driver, but we have not tested them.
 - **Mac** with Apple Silicon (M1 or newer), Apple's command line tools and [Homebrew](https://brew.sh)
 - **Linux** on a 64-bit PC, with GCC, make, git and Python 3.10 or newer. It uses your graphics card through Vulkan (Intel, AMD, NVIDIA) or CUDA when their tools are installed, and tells you what to add.
 
@@ -51,7 +59,20 @@ Prefer a file? [Download the zip](https://github.com/AvichalKhanna/sparecore/rel
 
 ## Benchmarks
 
-**A 35B model at 12 to 16 tokens a second, on a laptop with a 4 GB GTX 1650 and 8 GB of RAM.** That is 2.8 times as fast as llama.cpp with both held to 2.5 GB of RAM, and 2.0 times with no limit. Both ran on their default settings.
+All on one laptop: a 4 GB GTX 1650, 8 GB of RAM, Windows 11, a cold start and no saved prompt.
+
+**Reading a prompt (new in 0.1.28).** This is how long you wait before the answer starts. It matters most for coding agents, which send thousands of tokens of instructions and files.
+
+| Model | Prompt | SpareCore 0.1.28 | SpareCore 0.1.27 | llama.cpp, best setting | vs llama.cpp |
+|---|---|---|---|---|---|
+| Qwen3.6-35B-A3B (2-bit) | 4,372 tokens | **19.9 s** | 48.2 s | 76.0 s (`-b 4096 -ub 4096`) | **3.8×** |
+| Qwen3-4B (4-bit, fits the GPU) | 4,068 tokens | **12.2 s** | | 32.5 s | **2.7×** |
+
+For Qwen3.6, the answers match 0.1.27's closely: 98.4% of next-word choices are the same.
+
+**Writing.** This is how fast the answer appears once it starts. 0.1.28 writes at the same speed as 0.1.27 (10.4 and 10.2 tokens a second in alternating runs after the same long prompt).
+
+**A 35B model at 12 to 16 tokens a second.** That is 2.8 times as fast as llama.cpp with both held to 2.5 GB of RAM, and 2.0 times with no limit. Both ran on their default settings.
 
 <p align="center">
   <img src="assets/speed.svg" width="700" alt="Tokens written per second, both on default settings. Held to 2.5 GB of RAM: SpareCore 12.1, llama.cpp 4.4. No RAM limit: SpareCore 15.8, llama.cpp 7.8">
@@ -69,17 +90,48 @@ A large model like Qwen3.6-35B is made of thousands of small parts called expert
 
 It also rearranges the model file once, so each expert takes one read from the SSD instead of three. The model itself does not change.
 
+In 0.1.28, a long prompt is read in large pieces:
+- The experts a piece needs are multiplied together on the graphics card, in groups.
+- The next layer's experts are read from the SSD while the current layer runs.
+
+**The context (KV cache)** holds the conversation so far. It is kept in 8-bit when 16-bit does not fit. On the 30B models, once a chat passes 4,096 tokens, it switches to 4-bit, which is 3.37× smaller than 16-bit. The newest 128 tokens stay in full 16-bit. At 8,900 tokens on Qwen3-Coder-30B, the context took 296 MB of graphics memory instead of 881 MB. `SPARECORE_KV4_DEFAULT=0` turns this off, and `SPARECORE_KV_PAGED_Q=4` turns it on for other models.
+
 ## Use it
 
 | Command | What it does |
 |---|---|
 | `sparecore` | every command, one line each |
 | `sparecore chat qwen3.6` | chat in this window |
-| `sparecore harness qwen3.6` | **experimental:** a coding agent in this window: it reads and writes files, runs commands, searches the web and remembers past sessions. `/models` in it shows your models and downloads more in the background while you keep chatting |
+| `sparecore harness qwen3.6` | **experimental:** a coding agent in this window. It reads and writes files, runs commands, searches the web and remembers past sessions ([guide below](#the-coding-agent)) |
 | `sparecore run qwen3.6` | start it for other apps |
 | `sparecore list` | show the models, and whether they fit your PC |
 | `sparecore status` | show your free memory |
 | `sparecore remove qwen3.6` | delete a model |
+
+### The coding agent
+
+`sparecore harness qwen3-coder` (or any model) opens it in the folder you are in. Ask in plain words, such as *"fix the error in main.tsx"*, and it reads the files, makes the change and shows you what it did. It asks before it changes files or runs commands, unless you allow that.
+
+- **Full screen.** The input box stays at the bottom. The mouse wheel and PgUp/PgDn scroll back. `SPARECORE_FULLSCREEN=0` gives the old layout.
+- **Type `/`** to see the commands. Most open in a box over the chat, and Esc closes it.
+- **Big jobs** are split between helpers (sub-agents), shown together on one live board.
+- **Undo:** `/undo` takes the model's file changes back to any earlier message.
+
+| Command | What it does |
+|---|---|
+| `/models` | switch model (the conversation carries over) or download one while you keep chatting |
+| `/permissions` | which tools run without asking. **All tools** allows every tool for this chat at once |
+| `/memory` | what is using your RAM, live. Programs marked ✕ can be closed with Enter or X. Windows and SpareCore itself are kept |
+| `/usage` · `/status` | tokens used, speed, model, folder and context |
+| `/config` | settings: live preview, smooth text, show thinking, RAM kept free |
+| `/stash` · `/new` · `/clear` | continue an earlier session, start a new one, clear the context |
+| `/squeeze` | summarise the conversation to free context |
+| `/learn` | read this folder and write `SPARECORE.md`, which is read at the start of every chat here |
+| `/shells` · `/stop bg1` | programs it started in the background, and stopping one |
+| `/checkup` | check the engine, GPU, tools and disk, and say what is wrong |
+| `/export` · `/copy` · `/report` | save the chat as Markdown, copy the last reply, write a bug report file |
+
+Nothing is sent anywhere, except web searches when you allow the web tools.
 
 <details>
 <summary><b>More options</b></summary>
@@ -139,12 +191,18 @@ Experimental means it should run, but we have not checked its answers and speed.
 
 </details>
 
-## Coming next
+## What's coming
 
-- Faster reading of long prompts (about 75 tokens a second today)
-- A better KV cache, kept between sessions
-- Speeds measured on more Macs, on Linux and on Intel graphics cards
-- Intel and AMD graphics cards on Windows, through Vulkan, in the next release
+| When | What |
+|---|---|
+| **1 January 2027** | **0.1.28 for Windows + NVIDIA:** faster prompt reading, smaller context, the new coding agent screen (this release) |
+| **7 January 2027** | **0.1.28 for Mac** (Apple Silicon): the same changes on the Mac's graphics chip, with its speeds measured |
+| After the Mac build | Linux with the same changes. Until then, Linux installs 0.1.27 |
+| Next | Qwen4-35B-A3B, a new model family the engine cannot run yet |
+| Next | Intel and AMD graphics cards on Windows, through Vulkan |
+| Next | Prompts read even faster (less waiting on the SSD), and the context kept between sessions |
+
+We will update this table if a date moves.
 
 ## Questions
 
@@ -152,6 +210,13 @@ Experimental means it should run, but we have not checked its answers and speed.
 <summary><b>Will it be 2.8 times as fast on my PC?</b></summary>
 
 We don't know yet. The gain should be largest when the model is much bigger than your memory. [Tell us what you get](https://github.com/AvichalKhanna/sparecore/issues), good or bad.
+
+</details>
+
+<details>
+<summary><b>When is the Mac version coming?</b></summary>
+
+The Mac build with 0.1.28's changes comes on 7 January 2027. Until then, the Mac install command gives you 0.1.27, which already runs Qwen3-30B-A3B at 87.5 tokens a second on an M5 Pro.
 
 </details>
 
@@ -165,7 +230,7 @@ SSDs wear from writing, and while the model answers, SpareCore only reads it. Th
 <details>
 <summary><b>Are the answers as good as with other engines?</b></summary>
 
-Rearranging the file does not change the model. We have not yet compared the answers with llama.cpp's. The default Qwen3.6 is a 2-bit version, which is less accurate than larger ones.
+Rearranging the file does not change the model. The faster prompt reading in 0.1.28 gives the same next word as 0.1.27 98.4% of the time. Compared with the exact 16-bit context on Qwen3-Coder-30B, the new 4-bit one gives the same next word 96.9% of the time, the same as the 8-bit context. We have not yet compared the answers with llama.cpp's. The default Qwen3.6 is a 2-bit version, which is less accurate than larger ones.
 
 </details>
 
