@@ -1191,8 +1191,8 @@ def show_commands(args=None):
     if last and last in installed():
         say(f"  {c('1', 'Last used')}   sparecore chat {last}")
     else:
-        say(f"  {c('1', 'First time?')} sparecore chat qwen3-0.6b   {c('2', '(0.4 GB, checks that it works)')}")
-        say(f"  {c('1', 'Big model')}   sparecore chat qwen3.6      {c('2', '(12.6 GB, asks before it downloads)')}")
+        say(f"  {c('1', 'First time?')} sparecore chat qwen3.6      {c('2', '(12.6 GB, asks before it downloads)')}")
+        say(f"  {c('1', 'For code')}    sparecore chat qwen3-coder  {c('2', '(14.7 GB)')}")
     say(f"  {c('2', 'More on a command: sparecore COMMAND --help  |  github.com/AvichalKhanna/sparecore')}")
     say("")
 

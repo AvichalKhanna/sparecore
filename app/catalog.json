@@ -111,28 +111,6 @@
     "embed_bytes": 319065600,
     "dense_bytes": 2172258304
    }
-  },
-  {
-   "id": "qwen3-0.6b",
-   "name": "Qwen3-0.6B (4-bit)",
-   "status": "experimental",
-   "about": "tiny: checks that the install works",
-   "license": "Apache-2.0",
-   "repo": "unsloth/Qwen3-0.6B-GGUF",
-   "revision": "50968a4468ef4233ed78cd7c3de230dd1d61a56b",
-   "file": "Qwen3-0.6B-Q4_K_M.gguf",
-   "size": 396705472,
-   "sha256": "ac2d97712095a558e31573f62f466a3f9d93990898b0ec79d7c974c1780d524a",
-   "facts": {
-    "arch": "qwen3",
-    "name": "Qwen3-0.6B (4-bit)",
-    "layers": 28,
-    "experts": 0,
-    "topk": 0,
-    "expert_bytes": 0,
-    "embed_bytes": 127626240,
-    "dense_bytes": 263127040
-   }
   }
  ]
 }

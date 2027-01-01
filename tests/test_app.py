@@ -30,6 +30,9 @@ import programs       # noqa: E402
 
 GB, GIB = planner.GB, planner.GIB
 FACTS = {m["id"]: m["facts"] for m in cli.catalog()}
+# a small dense Qwen3 (no longer offered in the list: too small for the tools), for the planner tests
+FACTS["qwen3-0.6b"] = {"arch": "qwen3", "name": "Qwen3-0.6B (4-bit)", "layers": 28, "experts": 0, "topk": 0,
+                       "expert_bytes": 0, "embed_bytes": 127626240, "dense_bytes": 263127040}
 
 
 def pc(free, total=7.9, vram_free=4.0, compute=7.5, avx2=True, battery=False):

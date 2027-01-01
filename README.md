@@ -37,7 +37,7 @@ When the install finishes, SpareCore shows its commands and starts at once with 
 sparecore chat qwen3.6
 ```
 
-It asks before it downloads the model (12.6 GB). To try something small first, use `sparecore chat qwen3-0.6b` (0.4 GB).
+It asks before it downloads the model (12.6 GB).
 
 **You need** about 2.1 GB of free RAM and an SSD with 25.4 GB free for the setup of Qwen3.6, and one of these:
 
@@ -127,14 +127,13 @@ opencode starts each session with about 7,400 tokens of instructions, so its fir
 | `qwen3-coder` | code | 14.7 GB | experimental |
 | `qwen3-30b` | chat | 14.7 GB | experimental |
 | `qwen3-coder-next` | code, needs a lot of disk space | 26.8 GB | experimental |
-| `qwen3-0.6b` | checking that the install works | 0.4 GB | experimental |
 
 Experimental means it should run, but we have not checked its answers and speed.
 
 <details>
 <summary><b>Exact versions, and other models you can bring</b></summary>
 
-- **In the list:** Qwen3.6-35B-A3B (2-bit), Qwen3-Coder-30B-A3B (3-bit), Qwen3-30B-A3B (3-bit), Qwen3-Coder-Next-80B-A3B (2-bit), Qwen3-0.6B (4-bit)
+- **In the list:** Qwen3.6-35B-A3B (2-bit), Qwen3-Coder-30B-A3B (3-bit), Qwen3-30B-A3B (3-bit), Qwen3-Coder-Next-80B-A3B (2-bit)
 - **Your own GGUF files, mixture of experts:** Qwen3.6, Qwen3.5, Qwen3, Qwen3-Coder, Qwen3-Next, Qwen3-Coder-Next
 - **Your own GGUF files, dense:** Qwen3, Qwen3.5, Qwen3.8-27B, Flint, Muse Spark, LFM3 (text). These have to fit in your memory, and gain little here.
 
