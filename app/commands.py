@@ -77,7 +77,8 @@ KEEP = {"system", "registry", "memory compression", "smss.exe", "csrss.exe", "wi
         "secure system", "system idle process", "conhost.exe", "sihost.exe", "ctfmon.exe", "explorer.exe",
         "windowsterminal.exe", "openconsole.exe", "powershell.exe", "pwsh.exe", "cmd.exe", "python.exe",
         "pythonw.exe", "qwen36.exe", "exec-core.exe", "claude.exe", "node.exe", "searchindexer.exe", "audiodg.exe",
-        "nvcontainer.exe", "nvdisplay.container.exe", "spoolsv.exe", "taskhostw.exe", "runtimebroker.exe"}
+        "nvcontainer.exe", "nvdisplay.container.exe", "spoolsv.exe", "taskhostw.exe", "runtimebroker.exe",
+        "bash.exe", "sh.exe", "mintty.exe", "wsl.exe", "wslhost.exe"}   # shells, like cmd and PowerShell above
 LABEL = {"qwen36.exe": "the model (SpareCore engine)", "exec-core.exe": "SpareCore tools", "python.exe": "Python (this chat among them)",
          "msedge.exe": "Microsoft Edge", "chrome.exe": "Google Chrome", "firefox.exe": "Firefox", "code.exe": "VS Code",
          "msedgewebview2.exe": "Edge WebView (used by other apps)", "explorer.exe": "Windows Explorer",
@@ -128,7 +129,81 @@ def _ram():
     return None, None
 
 
+def _key_wait(sec):
+    """A key if one is pressed within sec seconds, else None (the live /memory refreshes in between)."""
+    if os.name == "nt":
+        import msvcrt
+        end = time.time() + sec
+        while time.time() < end:
+            if msvcrt.kbhit():
+                return look._read_key()
+            time.sleep(0.05)
+        return None
+    import select
+    return look._read_key() if select.select([sys.stdin], [], [], sec)[0] else None
+
+
+def _memory_live(ui, top=15):
+    """/memory in its dialog, live: the list refreshes every 1.5 s; the arrows pick a program, Enter or X closes
+    the ones marked with a cross (forced, like Task Manager's End task); Windows and SpareCore's own are kept."""
+    at, msg = 0, ""
+    while True:
+        total, free = _ram()
+        shown = _processes()[:top]
+        at = min(at, max(0, len(shown) - 1))
+        big = max((mb for _, mb, _ in shown), default=1)
+        out = []
+        if total:
+            used, w = total - free, 30
+            fill = int(w * used / total)
+            out.append("\n  " + ui.c(look.BOLD, "Memory") + f"  {used:.1f} of {total:.1f} GB in use, "
+                       + ui.c(look.GREEN if free > 1.5 else look.YELLOW, f"{free:.1f} GB free") + ui.c(look.GREY, "   live") + "\n  "
+                       + ui.c(look.BRAND, "\u2588" * fill) + ui.c(look.GREY, "\u2591" * (w - fill)) + "\n\n")
+        for i, (name, mb, pids) in enumerate(shown):
+            low = name.lower()
+            kept = low in KEEP
+            x = ui.c(look.GREY, "   ") if kept else ui.c(look.RED, " \u2715 ")
+            ptr = ui.c(look.BRAND + look.BOLD, "\u276f") if i == at else " "
+            bar = ui.c(look.BRAND, "\u2587" * max(1, int(12 * mb / big)))
+            count = f" \u00d7{len(pids)}" if len(pids) > 1 else ""
+            size = f"{mb / 1024 if mb >= 1024 else mb:7.1f} {'GB' if mb >= 1024 else 'MB'}"
+            label = (name[:26] + count) if i != at else ui.c(look.BOLD, f"{name[:26] + count:31}")
+            out.append(f" {ptr}{x}{label if i == at else f'{label:31}'} {size}  {bar:14}"
+                       + ui.c(look.GREY, f" {LABEL.get(low, '')}" + (" (kept)" if kept else "")) + "\n")
+        out.append("\n  " + ui.c(look.GREY, "\u2191\u2193 pick \u00b7 Enter or X closes a program marked \u2715 (forced: unsaved work is lost) \u00b7 Esc returns") + "\n")
+        if msg:
+            out.append("  " + msg + "\n")
+        ui.panel_clear()
+        ui.write("".join(out))
+        ui.panel_dirty = False   # Esc leaves at once
+        k = _key_wait(1.5)
+        if k is None:
+            continue
+        if k in ("esc", "q", "Q"):
+            return
+        if k == "up":
+            at = (at - 1) % max(1, len(shown))
+        elif k == "down":
+            at = (at + 1) % max(1, len(shown))
+        elif k in ("enter", "x", "X") and shown:
+            name, mb, pids = shown[at]
+            if name.lower() in KEEP:
+                msg = ui.c(look.GREY, f"{name} is kept: it is Windows itself or part of SpareCore")
+                continue
+            flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            if os.name == "nt":
+                for pid in pids:
+                    subprocess.run(["taskkill", "/F", "/PID", str(pid)], capture_output=True, creationflags=flags)
+            else:
+                subprocess.run(["kill", "-9"] + [str(p) for p in pids], capture_output=True)
+            time.sleep(0.6)
+            gone = not any(n == name for n, _, _ in _processes())
+            msg = (ui.c(look.GREEN, "\u2713") + f" {name} closed, about {mb:,.0f} MB freed") if gone else ui.c(look.RED, f"{name} is still running (it may need administrator rights)")
+
+
 def memory(ui, top=15):
+    if getattr(ui, "panel", None) and getattr(ui, "alt", False) and ui.live and sys.stdin.isatty():
+        return _memory_live(ui, top)
     total, free = _ram()
     procs = _processes()
     if total:
