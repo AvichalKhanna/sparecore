@@ -32,11 +32,35 @@ How it was measured:
 - The engines wrote different text: by default llama.cpp's server let the model think first, and SpareCore did not.
 - One PC and one model. Other PCs and models will give other numbers.
 
-## Reading prompts
+## Reading prompts (0.1.28, 1 January 2027)
 
-These numbers are for writing. Reading a prompt is slower than we want: about 73 to 76 tokens a second on the same PC.
-The coding agent opencode 1.19.6 opens a new session with 7,432 tokens, and its first reply took 98 to 101 seconds. Later
-replies in the same session began after 2.3 to 7.2 seconds. One run, with `--ctx 16384`.
+The time from sending a long prompt to the first word of the answer. Same laptop (GTX 1650 4 GB, 8 GB RAM, Windows 11),
+cold start, no saved prompt, temperature 0. The prompt is the coding agent's real first request (its instructions, tool
+list and a question).
+
+| Model | Prompt | llama.cpp | SpareCore 0.1.28 | Faster |
+|---|---|---|---|---|
+| Qwen3.6-35B-A3B UD-Q2_K_XL | 4,372 tokens | 76.0 s | 19.9 s | 3.8x |
+| Qwen3-4B-Instruct-2507 Q4_K_M | 4,068 tokens | 32.5 s | 12.2 s | 2.7x |
+
+- llama.cpp for Qwen3.6: `-ngl 99 --n-cpu-moe 40 -fa on -b 4096 -ub 4096`, the fastest of the settings we tried. With its
+  default batch (`-ub 512`) it took 237.9 s, and with `-b 2048 -ub 2048` 96.1 s.
+- SpareCore on its default settings. For Qwen3.6 it reads the prompt in 3,072-token pieces; each piece's experts are
+  multiplied together on the GPU, and the next layer's experts are read from the SSD while the current one runs.
+- After the 4B prompt, SpareCore wrote 46.7 tokens a second and llama.cpp 33.2.
+- Quality: on Qwen3.6, 0.1.28 picks the same next word as 0.1.27 98.4% of the time (perplexity 2.336 against 2.315).
+- Writing speed is unchanged for Qwen3.6: 10.4 and 10.2 tokens a second (0.1.28 and 0.1.27) in alternating runs after the
+  same long prompt.
+- Qwen3-Coder-30B is not in the table: its prompt reading is about twice as fast as in 0.1.27, but its writing is slower in
+  this version, and we will publish its numbers when that is fixed.
+
+## Context memory (0.1.28)
+
+Qwen3-Coder-30B-A3B, a conversation of 8,900 tokens, through the coding agent: the context took 296 MB of graphics memory
+(measured). llama.cpp's default 16-bit cache would take 875 MB: 48 layers x 4 KV heads x 128 values x key and value x 2
+bytes = 96 KiB a token (computed, not run). The new 4-bit cache starts once a chat passes 4,096 tokens and keeps the newest
+128 tokens in 16-bit. Against the exact 16-bit cache it picks the same next word 96.9% of the time, the same as the 8-bit
+cache.
 
 ## Earlier test, 27 December 2026
 

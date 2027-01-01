@@ -72,7 +72,7 @@ All on one laptop: a 4 GB GTX 1650, 8 GB of RAM, Windows 11, a cold start and no
 |---|---|---|---|---|
 | Qwen3.6-35B-A3B (2-bit) | 4,372 tokens | 76.0 s (`-b 4096 -ub 4096`) | **19.9 s** | **3.8×** |
 | Qwen3-4B (4-bit, fits the GPU) | 4,068 tokens | 32.5 s | **12.2 s** | **2.7×** |
-| Qwen3-Coder-30B-A3B (3-bit) | | – | – | – |
+| Qwen3-Coder-30B-A3B (3-bit) | – | – | – | – |
 
 **Context memory (new in 0.1.28).** The context holds the conversation so far, and it has to fit next to the model in graphics memory.
 
@@ -97,7 +97,7 @@ For Qwen3.6, the answers match the previous version's closely: 98.4% of next-wor
   <img src="assets/speed.svg" width="700" alt="Tokens written per second, both on default settings. Held to 2.5 GB of RAM: SpareCore 12.1, llama.cpp 4.4. No RAM limit: SpareCore 15.8, llama.cpp 7.8">
 </p>
 
-This is one laptop and one model, so yours will give other numbers. [How we measured it](docs/benchmarks.md)
+This is one laptop, so yours will give other numbers. [How we measured all of this](docs/benchmarks.md)
 
 ## How it works
 
@@ -113,7 +113,7 @@ In 0.1.28, a long prompt is read in large pieces:
 - The experts a piece needs are multiplied together on the graphics card, in groups.
 - The next layer's experts are read from the SSD while the current layer runs.
 
-**The context (KV cache)** holds the conversation so far. It is kept in 8-bit when 16-bit does not fit. On the 30B models, once a chat passes 4,096 tokens, it switches to 4-bit, which is 3.37× smaller than 16-bit. The newest 128 tokens stay in full 16-bit. At 8,900 tokens on Qwen3-Coder-30B, the context took 296 MB of graphics memory instead of 881 MB. `SPARECORE_KV4_DEFAULT=0` turns this off, and `SPARECORE_KV_PAGED_Q=4` turns it on for other models.
+**The context (KV cache)** holds the conversation so far. It is kept in 8-bit when 16-bit does not fit. On the 30B models, once a chat passes 4,096 tokens, it switches to 4-bit, which is 3.37× smaller than 16-bit. The newest 128 tokens stay in full 16-bit. At 8,900 tokens on Qwen3-Coder-30B, the context took 296 MB of graphics memory; a 16-bit cache would take 875 MB. `SPARECORE_KV4_DEFAULT=0` turns this off, and `SPARECORE_KV_PAGED_Q=4` turns it on for other models.
 
 ## Use it
 
@@ -127,6 +127,7 @@ In 0.1.28, a long prompt is read in large pieces:
 | `sparecore list` | show the models, and whether they fit your PC |
 | `sparecore status` | show your free memory |
 | `sparecore remove qwen3.6` | delete a model |
+| `sparecore update` | install the newest version (your models and settings stay) |
 
 ### The coding agent
 
@@ -238,6 +239,27 @@ We don't know yet. The gain should be largest when the model is much bigger than
 <summary><b>When is the Mac version coming?</b></summary>
 
 On 7 January 2027, with everything in 0.1.28. This page will have the install command for it that day.
+
+</details>
+
+<details>
+<summary><b>Does it send anything to the internet?</b></summary>
+
+No. There is no account, no sign-in and no usage tracking. The internet is used only to download a model you pick, to check GitHub once a day for a newer version (`SPARECORE_NO_UPDATE_CHECK=1` turns that off), and for web searches when you let the coding agent use its web tools.
+
+</details>
+
+<details>
+<summary><b>Something is not working</b></summary>
+
+In the coding agent, type `/checkup`: it checks the engine, the graphics card, the tools and the disk, and says what is wrong. `/report` writes a file with the last messages and the engine's log that you can attach to an [issue](https://github.com/AvichalKhanna/sparecore/issues). Nothing is sent by itself.
+
+</details>
+
+<details>
+<summary><b>Does it run on Android (Termux)?</b></summary>
+
+We have not tested it. Inside proot-distro (Ubuntu or Debian on a 64-bit phone) the Linux install may work, without the phone's GPU. If you try it, [tell us](https://github.com/AvichalKhanna/sparecore/issues).
 
 </details>
 
