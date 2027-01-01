@@ -3151,11 +3151,14 @@ static int q36cc_paged_env(void) {   /* -1 never, 0 auto, 1 always */
     }
     return v;
 }
-/* the positions from which the paged KV takes over (auto) */
+static int g_q36cc_kv4_early = 0;   /* q36cc_paged_pick chose kv4 by default: the paged KV takes over at 4096 positions */
+/* the positions from which the paged KV takes over (auto): 0.75 of the context; 4096 where kv4 is the model's default
+ * format (below that the exact mirrors keep the prompt store and the system prompt on disk working, as before) */
 static int q36cc_paged_at(void) {
     static int T = -1;
     if (T < 0) {
         const char *e = getenv("SPARECORE_KV_PAGED_AT");
+        if ((!e || !*e) && g_q36cc_kv4_early) return 4096;
         double f = e && *e ? atof(e) : 0.75;
         if (f <= 0) f = 0.75;
         T = f > 1 ? (int)f : (int)(f * qwen36_max_ctx());
@@ -3170,7 +3173,8 @@ static int q36cc_paged_at(void) {
  * decode speed and the same greedy text (engine), KL 0.0035 and top-1 96.9% against int8's 96.9% (simulation);
  * Qwen3-4B at 4K KL 0.0028, perplexity unchanged (engine). Qwen3.6 (qwen35moe, 10 of 40 layers attention) keeps int8:
  * kv4 kept 93.8% of its top-1 tokens there (simulation). SPARECORE_KV4_DEFAULT=0 keeps int8 everywhere, =1 takes kv4
- * on any all-attention model the kernels take. */
+ * on any all-attention model the kernels take. Where kv4 is the default the paged KV takes over at 4096 positions
+ * (q36cc_paged_at), not at 0.75 of the context. */
 static void q36cc_paged_pick(const Cfg *c) {
     const char *e = getenv("SPARECORE_KV4_DEFAULT");
     int all = 1;
@@ -3179,6 +3183,8 @@ static void q36cc_paged_pick(const Cfg *c) {
     const int fam = arch && (!strcmp(arch, "qwen3") || !strcmp(arch, "qwen3moe"));
     const int on = e && *e ? *e == '1' : fam;
     g_q36cc_paged_dflt = on && all && q36cc_kv4_able(c) ? 4 : 8;
+    const char *q = getenv("SPARECORE_KV_PAGED_Q");
+    g_q36cc_kv4_early = g_q36cc_paged_dflt == 4 && !(q && *q);
 }
 /* whether this chain and model can run the paged KV at all (the kernels' and the one copy's conditions) */
 static int q36cc_paged_able(Q36CChain *ch, Model *m) {
