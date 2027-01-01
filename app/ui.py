@@ -832,6 +832,7 @@ class Ui:
         bot = self.c(BRAND, "\u2570" + "\u2500" * (w - 2) + "\u256f")
         body = []
         for text in lines:
+            text = clip(text, w - 4)   # a long note, folder or model name never pushes the right border out
             pad = max(0, w - 4 - vis(text))
             body.append(self.c(BRAND, "\u2502") + " " + text + " " * pad + " " + self.c(BRAND, "\u2502"))
         self.write("\n" + top + "\n" + "\n".join(body) + "\n" + bot + "\n")
