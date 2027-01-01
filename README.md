@@ -39,13 +39,13 @@ irm https://raw.githubusercontent.com/AvichalKhanna/sparecore/main/install.ps1 |
 curl -fsSL https://raw.githubusercontent.com/AvichalKhanna/sparecore/ports/install.sh | sh
 ```
 
-When the install finishes, SpareCore shows its commands and starts at once with the best model already on your PC. It looks in the usual folders, such as LM Studio's and Downloads, in about a second. With none on your PC, it offers to download one. Later, type `sparecore` to see every command (or to start the model you used last), or start chatting:
+**What happens next, by itself:**
 
-```
-sparecore chat qwen3.6
-```
+1. **It checks your PC:** graphics card, RAM and free disk space. This takes about a second, and nothing is sent anywhere.
+2. **It looks for models you already have**, in the usual folders such as LM Studio's and Downloads. If it finds one the engine runs, it starts the coding agent with it at once.
+3. **If you have none**, it lists the models that fit your PC, with one recommended. Press Enter, and it downloads that one and starts the coding agent.
 
-It asks before it downloads the model (12.6 GB).
+**After that, just type `sparecore`.** It opens the coding agent with the model you used last. Inside it, `/models` switches model or downloads another.
 
 **You need** about 2.1 GB of free RAM and an SSD with 25.4 GB free for the setup of Qwen3.6, and one of these:
 
@@ -100,8 +100,9 @@ In 0.1.28, a long prompt is read in large pieces:
 
 | Command | What it does |
 |---|---|
-| `sparecore` | every command, one line each |
-| `sparecore chat qwen3.6` | chat in this window |
+| `sparecore` | the coding agent with the model you used last (the first time: the setup above) |
+| `sparecore help` | every command, one line each |
+| `sparecore chat qwen3.6` | a plain chat in this window, without the tools |
 | `sparecore harness qwen3.6` | **experimental:** a coding agent in this window. It reads and writes files, runs commands, searches the web and remembers past sessions ([guide below](#the-coding-agent)) |
 | `sparecore run qwen3.6` | start it for other apps |
 | `sparecore list` | show the models, and whether they fit your PC |
