@@ -104,6 +104,7 @@ typedef struct {
     int *kv_host;                              /* mine (MINE_KVDEV): the leading positions the host's cache holds (INT_MAX: all) */
     CcBuf **ksum;                              /* mine (MINE_QUEST): per attention layer, its keys' page summaries */
     CcBuf *kq_sk, *kq_sv; int kq_scap;         /* mine (MINE_KVQ): a layer dequantized to float16 (a prompt chunk, a sync) */
+    int *kv4_nq;                               /* mode 4 (sc_kv4.cuh): per attention layer, the positions packed (the rest in its ring) */
     int dn_where, host_zero;
     CcBuf *x, *nrm, *tmp, *q, *k, *v, *ctx, *qkvz, *ab, *cv, *dny, *h2, *lg, *gs, *us, *hs, *ds, *sgd, *fin, *out;
     CcBuf *h2d, *lgd, *kvd, *outd, *xd, *lfd, *routed, *cs;
@@ -415,7 +416,7 @@ static int q36cc_kvdev(const Q36CChain *ch, const Model *m) {
  * the MINE_QUEST_TOK positions of the best pages. */
 static int mine_kvq_env(void) {
     static int v = -1;
-    if (v < 0) { const char *e = getenv("MINE_KVQ"); v = e ? atoi(e) : 0; if (v != 8 && v != 35 && v != 44 && v != 34) v = 0; }
+    if (v < 0) { const char *e = getenv("MINE_KVQ"); v = e ? atoi(e) : 0; if (v != 8 && v != 35 && v != 44 && v != 34 && v != 4) v = 0; }
     return v;
 }
 static int mine_quest_env(void) {
@@ -435,9 +436,14 @@ static int mine_quest_pages(void) {   /* the budget in pages */
 }
 /* the paged KV's packed format (SPARECORE_KV_PAGED_Q): 8 int8 by default (+0.8% perplexity on Qwen3-Coder-30B at 10K,
  * LOG.md 2026-12-13), or 44 / 35 / 34 as MINE_KVQ */
+static int g_q36cc_paged_dflt = 8;   /* unset SPARECORE_KV_PAGED_Q: q36cc_paged_able's choice for the model (q36cc_paged_pick) */
 static int q36cc_paged_q(void) {
     static int v = -1;
-    if (v < 0) { const char *e = getenv("SPARECORE_KV_PAGED_Q"); v = e && *e ? atoi(e) : 8; if (v != 8 && v != 35 && v != 44 && v != 34) v = 8; }
+    if (v < 0) {
+        const char *e = getenv("SPARECORE_KV_PAGED_Q");
+        if (!e || !*e) return g_q36cc_paged_dflt;
+        v = atoi(e); if (v != 8 && v != 35 && v != 44 && v != 34 && v != 4) v = 8;
+    }
     return v;
 }
 /* the packed format in force: MINE_KVQ's (always on), or the paged KV's while it runs; 0 none */
@@ -445,7 +451,35 @@ static int q36cc_kvq_mode(void) { const int v = mine_kvq_env(); return v ? v : g
 static int q36cc_quest_on(void) { return mine_quest_env() || g_q36cc_paged; }
 static int q36cc_kvq_cbb(int mode, int isv, int hd) { return mode == 8 ? hd : (isv ? mode == 35 : mode == 34) ? 3 * hd / 8 : hd / 2; }
 static int q36cc_kvq_sg(int mode, int hd) { return mode == 8 ? 1 : hd / 32; }   /* scales a row (mine_kvq.cuh: mkq_sg) */
-static size_t q36cc_kvq_bytes(int mode, int isv, int KV, int rows, int hd) { return (size_t)KV * rows * (q36cc_kvq_cbb(mode, isv, hd) + 4 * q36cc_kvq_sg(mode, hd)); }
+/* mode 4 (sc_kv4.cuh): the newest SPARECORE_KV4_WIN positions (128; a multiple of 32) stay float16 in a ring of win + 32
+ * rows; SPARECORE_KV4_V=lm reads the values' codes as Lloyd-Max levels instead of q4_0's */
+static int q36cc_kv4_win(void) {
+    static int w = -1;
+    if (w < 0) { const char *e = getenv("SPARECORE_KV4_WIN"); w = e && *e ? atoi(e) : 128; if (w < 0 || w > 4096) w = 128; w = w / 32 * 32; }
+    return w;
+}
+static int q36cc_kv4_vlut(void) { static int v = -1; if (v < 0) { const char *e = getenv("SPARECORE_KV4_V"); v = e && !strcmp(e, "lm"); } return v; }
+static inline int q36cc_kv4_front(int n) { const int f = (n - q36cc_kv4_win()) / 32 * 32; return f > 0 ? f : 0; }
+/* a mode 4 buffer's parts, bytes (cuda_chain.h CcKvq): codes, then the key groups' min/step or the values' scales, then the ring */
+static size_t q36cc_kv4_codes(int KV, int rows, int hd) { return (size_t)KV * rows * hd / 2; }
+static size_t q36cc_kv4_side(int isv, int KV, int rows, int hd) { return isv ? (size_t)KV * rows * (hd / 32) * 2 : (size_t)KV * (rows / 32) * 2 * hd * 2; }
+static size_t q36cc_kv4_ring(int KV, int hd) { return (size_t)KV * (q36cc_kv4_win() + 32) * hd * 2; }
+static size_t q36cc_kvq_bytes(int mode, int isv, int KV, int rows, int hd) {
+    if (mode == 4) return q36cc_kv4_codes(KV, rows, hd) + q36cc_kv4_side(isv, KV, rows, hd) + q36cc_kv4_ring(KV, hd);
+    return (size_t)KV * rows * (q36cc_kvq_cbb(mode, isv, hd) + 4 * q36cc_kvq_sg(mode, hd));
+}
+/* whether the backend has mode 4 and the model's shape is one its attention takes (sc_kv4.cuh kv4_attn_k) */
+static int q36cc_kv4_able(const Cfg *c) {
+    static int caps = -1;
+    if (caps < 0) {
+        CcKvq p; memset(&p, 0, sizeof p); p.op = MINE_KVQ_CAPS; p.mode = 4; p.hd = 128;
+        caps = cc_mine_kvq_ready() && cc_mine_kvq(NULL, NULL, NULL, NULL, NULL, NULL, &p);
+    }
+    const int hd = c->k_head_dim, KV = c->kv_heads;
+    if (!caps || KV < 1 || c->q_heads % KV || c->head_dim != hd || (hd != 64 && hd != 128 && hd != 256)) return 0;
+    const int G = c->q_heads / KV;
+    return G == 1 || G == 2 || G == 4 || G == 8;
+}
 static int q36cc_kvq(const Q36CChain *ch, const Model *m) {
     const int mode = q36cc_kvq_mode();
     if (!mode || !q36cc_kvdev(ch, m) || !cc_mine_kvq_ready()) return 0;
@@ -453,17 +487,18 @@ static int q36cc_kvq(const Q36CChain *ch, const Model *m) {
     if (KV < 1 || c->q_heads % KV || c->head_dim != hd || (hd != 64 && hd != 128 && hd != 256)) return 0;
     const int G = c->q_heads / KV;
     if (G != 1 && G != 2 && G != 4 && G != 8 && G != 16) return 0;
+    if (mode == 4 && !q36cc_kv4_able(c)) return 0;
     static int said;
     if (!said && mine_kvq_env()) {   /* the paged KV says its own line when it takes over */
         said = 1;
-        double b = (double)(q36cc_kvq_cbb(mode, 0, hd) + q36cc_kvq_cbb(mode, 1, hd) + 8 * q36cc_kvq_sg(mode, hd)), f = 4.0 * hd;
+        double b = mode == 4 ? hd * 4.75 / 4 : (double)(q36cc_kvq_cbb(mode, 0, hd) + q36cc_kvq_cbb(mode, 1, hd) + 8 * q36cc_kvq_sg(mode, hd)), f = 4.0 * hd;
         fprintf(stderr, "[mine] KVQ %d: the KV cache %s, %.0f bytes a position and head against %.0f in float16 (%.2fx)%s\n",
-                mode, mode == 8 ? "in int8 (a scale a row)" : mode == 44 ? "rotated, keys and values 4 bits (Lloyd-Max, a scale per 32)" : mode == 34 ? "rotated, keys 3 bits and values 4 bits (Lloyd-Max, a scale per 32)" : "rotated, keys 4 bits and values 3 bits (Lloyd-Max, a scale a row)",
+                mode, mode == 4 ? "keys 4-bit per channel, values 4-bit rotated, the newest positions float16" : mode == 8 ? "in int8 (a scale a row)" : mode == 44 ? "rotated, keys and values 4 bits (Lloyd-Max, a scale per 32)" : mode == 34 ? "rotated, keys 3 bits and values 4 bits (Lloyd-Max, a scale per 32)" : "rotated, keys 4 bits and values 3 bits (Lloyd-Max, a scale a row)",
                 b, f, f / b, mine_quest_env() ? "; Quest on" : "");
     }
     return mode;
 }
-static int q36cc_quest(const Q36CChain *ch, const Model *m) { return q36cc_quest_on() && q36cc_kvq(ch, m); }
+static int q36cc_quest(const Q36CChain *ch, const Model *m) { return q36cc_quest_on() && q36cc_kvq_mode() != 4 && q36cc_kvq(ch, m); }
 /* kq_sk/kq_sv at `rows` positions (float16, the mirror's layout) */
 static int q36cc_kvq_scratch(Q36CChain *ch, const Model *m, int rows) {
     if (ch->kq_sk && ch->kq_scap >= rows) return 1;
@@ -477,6 +512,7 @@ static CcKvq q36cc_kvq_p(const Model *m, int op, int isv, int cap, int t0, int n
     CcKvq p; memset(&p, 0, sizeof p);
     p.op = op; p.mode = q36cc_kvq_mode(); p.isv = isv; p.KVH = m->c.kv_heads; p.hd = m->c.k_head_dim;
     p.cap = cap; p.t0 = t0; p.n = n; p.page = mine_quest_page(); p.budget_pages = mine_quest_pages();
+    p.win = q36cc_kv4_win(); p.vlut = q36cc_kv4_vlut();
     return p;
 }
 /* layer i's page summaries again for rows [t0, t0+n) (Quest) */
@@ -490,6 +526,12 @@ static int q36cc_kvq_put(Q36CChain *ch, Model *m, int i, CcBuf *sk, CcBuf *sv, i
                          long long head, int t0, int n) {
     CcKvq p = q36cc_kvq_p(m, MINE_KVQ_PUT, 0, ch->kv_rows[i], t0, n);
     p.src_f16 = f16; p.src_off = off; p.src_row = row; p.src_head = head;
+    if (p.mode == 4) {   /* keys and values in one call: the groups leaving the window packed, the rest into the ring */
+        p.nq = ch->kv4_nq[i];
+        if (!cc_mine_kvq(ch->kc[i], sk, ch->vc[i], sv, NULL, NULL, &p)) return 0;
+        ch->kv4_nq[i] = q36cc_kv4_front(t0 + n);
+        return 1;
+    }
     int ok = cc_mine_kvq(ch->kc[i], sk, NULL, NULL, NULL, NULL, &p);
     p.isv = 1;
     ok = ok && cc_mine_kvq(ch->vc[i], sv, NULL, NULL, NULL, NULL, &p);
@@ -513,6 +555,7 @@ static int q36cc_kvq_deq(Q36CChain *ch, Model *m, int i, int t0, int n) {
     if (!q36cc_kvq_scratch(ch, m, ch->kv_rows[i])) return 0;
     CcKvq p = q36cc_kvq_p(m, MINE_KVQ_DEQ, 0, ch->kv_rows[i], t0, n);
     p.dcap = ch->kv_rows[i];
+    if (p.mode == 4) { p.nq = ch->kv4_nq[i]; return cc_mine_kvq(ch->kc[i], ch->kq_sk, ch->vc[i], ch->kq_sv, NULL, NULL, &p); }
     int ok = cc_mine_kvq(ch->kc[i], ch->kq_sk, NULL, NULL, NULL, NULL, &p);
     p.isv = 1;
     return ok && cc_mine_kvq(ch->vc[i], ch->kq_sv, NULL, NULL, NULL, NULL, &p);
@@ -533,7 +576,23 @@ static int q36cc_kvq_mirror(Q36CChain *ch, Model *m, int cap) {
         int ok = 1;
         if (os != cap || !ob[0] || !ob[1]) {
             for (int v = 0; v < 2 && ok; v++) ok = (nb[v] = cc_buf(q36cc_kvq_bytes(mode, v, KV, cap, hd), CC_DEV)) != NULL;
-            if (ok && valid > 0) {
+            if (ok && valid > 0 && mode == 4) {   /* codes and side data per head at the new stride, the ring as it is */
+                ok = cc_begin();
+                /* the packed groups a rewind below the frontier may still read back (the one holding `valid` included) */
+                const int vg = (valid + 31) / 32 * 32, nq = ch->kv4_nq[i] < vg ? ch->kv4_nq[i] : vg;
+                ch->kv4_nq[i] = nq;
+                for (int v = 0; v < 2 && ok; v++) {
+                    const size_t oc = q36cc_kv4_codes(KV, os, hd) / 4, nc = q36cc_kv4_codes(KV, cap, hd) / 4;
+                    const size_t os4 = q36cc_kv4_side(v, KV, os, hd) / 4, ns4 = q36cc_kv4_side(v, KV, cap, hd) / 4;
+                    for (int h = 0; h < KV && ok; h++) {
+                        ok = cc_copy(nb[v], (size_t)h * cap * hd / 8, ob[v], (size_t)h * os * hd / 8, (size_t)nq * hd / 8);
+                        if (!v) ok = ok && cc_copy(nb[v], nc + (size_t)h * (cap / 32) * hd, ob[v], oc + (size_t)h * (os / 32) * hd, (size_t)(nq / 32) * hd);
+                        else ok = ok && cc_copy(nb[v], nc + (size_t)h * cap * (hd / 64), ob[v], oc + (size_t)h * os * (hd / 64), (size_t)nq * (hd / 64));
+                    }
+                    ok = ok && cc_copy(nb[v], nc + ns4, ob[v], oc + os4, q36cc_kv4_ring(KV, hd) / 4);
+                }
+                ok = cc_submit(1) && ok;
+            } else if (ok && valid > 0) {
                 ok = cc_begin();
                 for (int v = 0; v < 2 && ok; v++) {
                     const size_t cb = (size_t)q36cc_kvq_cbb(mode, v, hd), sg = (size_t)q36cc_kvq_sg(mode, hd);
@@ -549,6 +608,7 @@ static int q36cc_kvq_mirror(Q36CChain *ch, Model *m, int cap) {
             ch->kc[i] = nb[0]; ch->vc[i] = nb[1];
         }
         ch->kv_rows[i] = cap; ch->kv_valid[i] = valid;
+        if (!valid) ch->kv4_nq[i] = 0;
         cc_free(ch->ksum[i]); ch->ksum[i] = NULL;
         if (quest) {
             ch->ksum[i] = cc_buf((size_t)KV * (cap / page) * 2 * hd * 2, CC_DEV);
@@ -628,6 +688,11 @@ static size_t q36cc_mirror_at(Model *m, int ctx) {
         const int hd = c->k_head_dim, mode = q36cc_kvq_mode();
         size_t row = (size_t)c->kv_heads * (q36cc_kvq_cbb(mode, 0, hd) + q36cc_kvq_cbb(mode, 1, hd) + 8 * q36cc_kvq_sg(mode, hd)), kv = 0;
         if (q36cc_quest_on()) row += (size_t)c->kv_heads * 2 * hd * 2 / mine_quest_page();
+        if (mode == 4) {   /* both buffers at ctx rounded up to a group */
+            const int r = (ctx + 31) / 32 * 32;
+            for (int i = 0; i < c->n_layers; i++) if (c->is_attn[i]) kv += q36cc_kvq_bytes(4, 0, c->kv_heads, r, hd) + q36cc_kvq_bytes(4, 1, c->kv_heads, r, hd);
+            return kv;
+        }
         for (int i = 0; i < c->n_layers; i++) if (c->is_attn[i]) kv += row * (size_t)ctx;
         return kv;
     }
@@ -746,7 +811,8 @@ static Q36CChain *q36cc_setup(Model *m, int mux_slots, const Q36Checkpoint *chec
     ch->kv_valid = calloc(L, sizeof(int)); ch->attn_ord = calloc(L, sizeof(int)); ch->kv_rows = calloc(L, sizeof(int));
     ch->kv_host = malloc((size_t)L * sizeof(int));
     ch->ksum = calloc(L, sizeof(void *));
-    if (!ch->kv_host || !ch->ksum) return NULL;
+    ch->kv4_nq = calloc(L, sizeof(int));
+    if (!ch->kv_host || !ch->ksum || !ch->kv4_nq) return NULL;
     for (int i = 0; i < L; i++) ch->kv_host[i] = INT_MAX;   /* nothing on the device yet: the host's rows are the cache */
     if (!ch->o_in || !ch->o_post || !ch->o_qn || !ch->o_kn || !ch->o_conv || !ch->o_dn || !ch->o_snk || !ch->t_ab || !ch->t_sg || !ch->t_gate || !ch->rgf ||
         !ch->o_ra || !ch->o_rf || !ch->o_pre || !ch->o_pf || !ch->t_ag || !ch->t_ld || !ch->t_lu ||
@@ -1700,6 +1766,7 @@ static int q36cc_kvdev_unpark(Model *m, int rows, int len) {
     if (ch->cap < len || rows > len) return 0;
     q36cc_dm_flush_books(ch, m);
     const int kvq = q36cc_kvq(ch, m);
+    if (kvq == 4) return 0;   /* mode 4 packs by position groups: the rows past `rows` cannot stand as they are; read again */
     for (int i = 0; i < c->n_layers; i++) {
         if (!c->is_attn[i]) continue;
         if (!ch->kc[i] || !ch->vc[i]) return 0;
@@ -1886,7 +1953,7 @@ static int q36cc_attention(Q36CChain *ch, Model *m, Layer *l, int i, int n, int 
     if (kvq) {   /* MINE_KVQ: a decode step reads the packed rows (Quest past its budget); a chunk a float16 copy */
         if (n == 1) {
             CcKvq p = q36cc_kvq_p(m, MINE_KVQ_ATTN, 0, rows, 0, 0);
-            p.a = a;
+            p.a = a; p.nq = ch->kv4_nq[i];
             return ok && cc_mine_kvq(ch->q, ch->kc[i], ch->vc[i], ch->ctx, ch->q, q36cc_quest(ch, m) ? ch->ksum[i] : NULL, &p) &&
                    q36cc_attn_out(ch, m, i, n);
         }
@@ -3084,17 +3151,40 @@ static int q36cc_paged_env(void) {   /* -1 never, 0 auto, 1 always */
     }
     return v;
 }
-/* the positions from which the paged KV takes over (auto) */
+static int g_q36cc_kv4_early = 0;   /* q36cc_paged_pick chose kv4 by default: the paged KV takes over at 4096 positions */
+/* the positions from which the paged KV takes over (auto): 0.75 of the context; 4096 where kv4 is the model's default
+ * format (below that the exact mirrors keep the prompt store and the system prompt on disk working, as before) */
 static int q36cc_paged_at(void) {
     static int T = -1;
     if (T < 0) {
         const char *e = getenv("SPARECORE_KV_PAGED_AT");
+        if ((!e || !*e) && g_q36cc_kv4_early) return 4096;
         double f = e && *e ? atof(e) : 0.75;
         if (f <= 0) f = 0.75;
         T = f > 1 ? (int)f : (int)(f * qwen36_max_ctx());
         if (T < 4096) T = 4096;
     }
     return T;
+}
+/* the paged KV's format where SPARECORE_KV_PAGED_Q is unset: kv4 (sc_kv4: 4-bit keys per channel, 4-bit rotated
+ * values, the newest 128 positions float16; 3.4x smaller than float16) on the Qwen3 family measured with it, a GGUF of
+ * architecture qwen3 or qwen3moe whose every layer is attention (Qwen3-4B, Qwen3-Coder-30B-A3B, Qwen3-30B-A3B), and
+ * int8 on everything else. Measured 2027-01-01: Qwen3-Coder-30B at 4K, kv4 against float16 KV, the same prompt speed and
+ * decode speed and the same greedy text (engine), KL 0.0035 and top-1 96.9% against int8's 96.9% (simulation);
+ * Qwen3-4B at 4K KL 0.0028, perplexity unchanged (engine). Qwen3.6 (qwen35moe, 10 of 40 layers attention) keeps int8:
+ * kv4 kept 93.8% of its top-1 tokens there (simulation). SPARECORE_KV4_DEFAULT=0 keeps int8 everywhere, =1 takes kv4
+ * on any all-attention model the kernels take. Where kv4 is the default the paged KV takes over at 4096 positions
+ * (q36cc_paged_at), not at 0.75 of the context. */
+static void q36cc_paged_pick(const Cfg *c) {
+    const char *e = getenv("SPARECORE_KV4_DEFAULT");
+    int all = 1;
+    for (int i = 0; i < c->n_layers; i++) all &= c->is_attn[i] != 0;
+    const char *arch = g_gguf ? gguf_get_str(&g_gg, "general.architecture") : NULL;
+    const int fam = arch && !strcmp(arch, "qwen3moe");   /* the MoE 30B: the VRAM win; dense qwen3 keeps int8 + Quest */
+    const int on = e && *e ? *e == '1' : fam;
+    g_q36cc_paged_dflt = on && all && q36cc_kv4_able(c) ? 4 : 8;
+    const char *q = getenv("SPARECORE_KV_PAGED_Q");
+    g_q36cc_kv4_early = g_q36cc_paged_dflt == 4 && !(q && *q);
 }
 /* whether this chain and model can run the paged KV at all (the kernels' and the one copy's conditions) */
 static int q36cc_paged_able(Q36CChain *ch, Model *m) {
@@ -3103,6 +3193,8 @@ static int q36cc_paged_able(Q36CChain *ch, Model *m) {
     const Cfg *c = &m->c; const int hd = c->k_head_dim, KV = c->kv_heads;
     if (c->attn_sinks || KV < 1 || c->q_heads % KV || c->head_dim != hd || (hd != 64 && hd != 128 && hd != 256)) return 0;
     const int G = c->q_heads / KV;
+    q36cc_paged_pick(c);
+    if (q36cc_paged_q() == 4 && !q36cc_kv4_able(c)) return 0;
     return G == 1 || G == 2 || G == 4 || G == 8 || G == 16;
 }
 /* every attention layer's mirrors dropped (the next step's mirror reallocates and uploads from the host) */
@@ -3111,7 +3203,7 @@ static void q36cc_paged_drop(Q36CChain *ch, Model *m) {
         if (!m->c.is_attn[i]) continue;
         cc_free(ch->kc[i]); cc_free(ch->vc[i]); ch->kc[i] = ch->vc[i] = NULL;
         cc_free(ch->ksum[i]); ch->ksum[i] = NULL;
-        ch->kv_valid[i] = 0; ch->kv_rows[i] = 0;
+        ch->kv_valid[i] = 0; ch->kv_rows[i] = 0; ch->kv4_nq[i] = 0;
     }
     cc_free(ch->kq_sk); cc_free(ch->kq_sv); ch->kq_sk = ch->kq_sv = NULL; ch->kq_scap = 0;
     ch->cap = 0; ch->snap_valid = 0;
@@ -3137,8 +3229,9 @@ static int q36cc_paged_on(Q36CChain *ch, Model *m, int reach) {
         if (valid > os) valid = os;
         if (valid > cap) valid = cap;
         CcBuf *nk = cc_buf(q36cc_kvq_bytes(mode, 0, KV, cap, hd), CC_DEV), *nv = cc_buf(q36cc_kvq_bytes(mode, 1, KV, cap, hd), CC_DEV);
-        CcBuf *ks = cc_buf((size_t)KV * (cap / page) * 2 * hd * 2, CC_DEV);
-        if (!nk || !nv || !ks) { cc_free(nk); cc_free(nv); cc_free(ks); ok = 0; break; }
+        CcBuf *ks = mode == 4 ? NULL : cc_buf((size_t)KV * (cap / page) * 2 * hd * 2, CC_DEV);
+        if (!nk || !nv || (!ks && mode != 4)) { cc_free(nk); cc_free(nv); cc_free(ks); ok = 0; break; }
+        ch->kv4_nq[i] = 0;
         ch->kc[i] = nk; ch->vc[i] = nv; ch->kv_rows[i] = cap;
         cc_free(ch->ksum[i]); ch->ksum[i] = ks;
         /* the float16 rows, [KV][os][hd], into the packed mirrors and their summaries (q36cc_kvq_put's PUT and SUMM) */
@@ -3158,7 +3251,7 @@ static int q36cc_paged_on(Q36CChain *ch, Model *m, int reach) {
      * from here lower it to where they start (q36cc_kv_down_slot) */
     fprintf(stderr, "[kvpaged] the context reached %d positions (threshold %d of %d): the KV is paged from here -- %s, one copy "
                     "on the GPU, %d-position pages, a new token reads the best %d positions; %.0f -> %.0f MB on the GPU\n",
-            reach, q36cc_paged_at(), qwen36_max_ctx(), mode == 8 ? "int8" : mode == 44 ? "4-bit keys and values" :
+            reach, q36cc_paged_at(), qwen36_max_ctx(), mode == 4 ? "4-bit keys per channel and values (newest positions float16)" : mode == 8 ? "int8" : mode == 44 ? "4-bit keys and values" :
             mode == 35 ? "4-bit keys, 3-bit values" : "3-bit keys, 4-bit values", page, mine_quest_pages() * page,
             was / 1e6, (q36cc_mirror_held(ch, m) + 2.0 * cc_bytes(ch->kq_sk)) / 1e6);
     return 1;
@@ -3166,16 +3259,21 @@ static int q36cc_paged_on(Q36CChain *ch, Model *m, int reach) {
 /* Back to the exact mirrors: the host's rows brought current for every position the device holds (dequantized),
  * then every mirror dropped; the next step reallocates float16 mirrors and uploads what it needs from the host.
  * 0 when the rows could not come down (the paged KV stays). */
-static int q36cc_paged_off(Q36CChain *ch, Model *m) {
+static int q36cc_paged_off(Q36CChain *ch, Model *m, int keep) {
+    const double t0 = tm_now();
     q36cc_dm_flush_books(ch, m);
-    if (!q36cc_kv_sync(ch, m, INT_MAX) || !cc_finish()) {
+    int back = 0;
+    for (int i = 0; i < m->c.n_layers; i++) if (m->c.is_attn[i] && ch->kv_valid[i] > back) back = ch->kv_valid[i];
+    if (back > keep) back = keep;
+    if (!q36cc_kv_sync(ch, m, keep) || !cc_finish()) {
         fprintf(stderr, "[kvpaged] the KV rows did not come back to the host: the paged KV stays\n");
         return 0;
     }
     q36cc_paged_drop(ch, m);
     g_q36cc_paged = 0;
     for (int i = 0; i < m->c.n_layers; i++) ch->kv_host[i] = INT_MAX;   /* the host's rows are the cache again */
-    fprintf(stderr, "[kvpaged] a new conversation: the KV is exact (float16) again\n");
+    fprintf(stderr, "[kvpaged] a new conversation: the KV is exact (float16) again (%d positions back on the host, %.0f ms)\n",
+            back, tm_now() - t0);
     return 1;
 }
 /* Before a step from pos_base over S rows (outside a frame): the paged KV takes over where the step reaches the
@@ -3191,7 +3289,8 @@ static void q36cc_paged_auto(Q36CChain *ch, Model *m, int pos_base, int S) {
         q36cc_dm_flush_books(ch, m);
         q36cc_paged_drop(ch, m);
         g_q36cc_paged = 1;
-        fprintf(stderr, "[kvpaged] the KV is paged from position %d (int8 unless SPARECORE_KV_PAGED_Q, one copy on the GPU)\n", pos_base);
+        fprintf(stderr, "[kvpaged] the KV is paged from position %d (%s, one copy on the GPU)\n", pos_base,
+                q36cc_paged_q() == 4 ? "kv4: 4-bit keys per channel, 4-bit values" : q36cc_paged_q() == 8 ? "int8" : "4/3-bit rotated");
         return;
     }
     q36cc_paged_on(ch, m, reach);
@@ -3201,7 +3300,7 @@ static void q36cc_paged_auto(Q36CChain *ch, Model *m, int pos_base, int S) {
 static void q36cc_paged_new_request(Model *m) {
     Q36CChain *ch = q36cc_of(m);
     if (!g_q36cc_paged || q36cc_paged_env() != 0 || !ch || !ch->ok || ch->failed) return;
-    q36cc_paged_off(ch, m);
+    q36cc_paged_off(ch, m, INT_MAX);
 }
 
 /* Every layer for S rows from host rows xh, the last nlogits rows' logits into `logit`;

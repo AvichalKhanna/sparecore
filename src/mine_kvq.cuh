@@ -566,11 +566,113 @@ static int mkq_scratch(CcCtx *c, size_t parts, size_t lists) {
     }
     return 1;
 }
+/* ---- mode 4 (sc_kv4.cuh): keys 4-bit per channel, values 4-bit rotated, the newest positions float16 ---- */
+#include "sc_kv4.cuh"
+struct Kv4Bufs { unsigned char *kc, *vc; __half *kp, *vs, *kr, *vr; };
+/* the parts of a layer's K and V buffers (cuda_chain.h CcKvq: mode 4) */
+static Kv4Bufs kv4_bufs(void *kb, void *vb, int KVH, int cap, int hd, int R) {
+    Kv4Bufs b;
+    unsigned char *k = reinterpret_cast<unsigned char *>(kb), *v = reinterpret_cast<unsigned char *>(vb);
+    const size_t codes = (size_t)KVH * cap * hd / 2;
+    b.kc = k; b.kp = reinterpret_cast<__half *>(k + codes);
+    b.kr = reinterpret_cast<__half *>(k + codes + (size_t)KVH * (cap / KV4_GRP) * 2 * hd * 2);
+    b.vc = v; b.vs = reinterpret_cast<__half *>(v + codes);
+    b.vr = reinterpret_cast<__half *>(v + codes + (size_t)KVH * cap * (hd / 32) * 2);
+    (void)R;
+    return b;
+}
+static inline int kv4_front(int n, int win) { const int f = (n - win) / KV4_GRP * KV4_GRP; return f > 0 ? f : 0; }
+static Kv4P kv4_p(const CcKvq *q) {
+    Kv4P p; memset(&p, 0, sizeof p);
+    p.KVH = q->KVH; p.hd = q->hd; p.cap = q->cap; p.win = q->win; p.R = q->win + KV4_GRP; p.vlut = q->vlut;
+    p.src_off = q->src_off; p.src_row = q->src_row; p.src_head = q->src_head; p.dcap = q->dcap;
+    return p;
+}
+static int cc_kv4(CcCtx *c, CcBuf *b0, CcBuf *b1, CcBuf *b2, CcBuf *b3, CcBuf *b4, const CcKvq *q) {
+    if (q->op == MINE_KVQ_CAPS) return 1;
+    if (q->cap % KV4_GRP || q->win < 0 || q->win % KV4_GRP || q->vlut < 0 || q->vlut > 1 || q->KVH < 1) return 0;
+    Kv4P p = kv4_p(q);
+    if (q->op == MINE_KVQ_PUT) {
+        if (!b0 || !b1 || !b2 || !b3 || q->n < 1 || q->t0 < 0 || q->t0 + q->n > q->cap) return 0;
+        Kv4Bufs B = kv4_bufs(fpw(b0), fpw(b2), q->KVH, q->cap, q->hd, p.R);
+        const int t0 = q->t0, end = t0 + q->n, f0 = kv4_front(t0, q->win), f1 = kv4_front(end, q->win);
+        int nq = q->nq < 0 ? 0 : q->nq > q->cap ? q->cap : q->nq;
+        if (nq > f0) {   /* a rewind below the packed frontier: its recent rows back into the ring */
+            const int r1 = nq < t0 ? nq : t0;
+            if (r1 > f0) {
+                p.t0 = f0;
+                coli_launch(kv4_unring_k, dim3((unsigned)(r1 - f0), (unsigned)q->KVH), 128, 0, c->stream, B.kr, B.vr, B.kc, B.kp, B.vc, B.vs, p);
+                if (!launched(c, "kv4 unring")) return 0;
+            }
+            nq = f0;
+        }
+        p.pos_base = t0;
+        if (f1 > nq) {
+            p.g0 = nq / KV4_GRP;
+            const dim3 g((unsigned)((f1 - nq) / KV4_GRP), (unsigned)q->KVH);
+            if (q->src_f16) coli_launch(kv4_put_k<__half>, g, 128, 0, c->stream, B.kc, B.kp, B.vc, B.vs, B.kr, B.vr,
+                                        reinterpret_cast<const __half *>(fp(b1)), reinterpret_cast<const __half *>(fp(b3)), p);
+            else coli_launch(kv4_put_k<float>, g, 128, 0, c->stream, B.kc, B.kp, B.vc, B.vs, B.kr, B.vr, fp(b1), fp(b3), p);
+            if (!launched(c, "kv4 put")) return 0;
+        }
+        const int r0 = f1 > t0 ? f1 : t0;
+        if (end > r0) {
+            p.t0 = r0;
+            const dim3 g((unsigned)(end - r0), (unsigned)q->KVH);
+            if (q->src_f16) coli_launch(kv4_ring_k<__half>, g, 128, 0, c->stream, B.kr, B.vr,
+                                        reinterpret_cast<const __half *>(fp(b1)), reinterpret_cast<const __half *>(fp(b3)), p);
+            else coli_launch(kv4_ring_k<float>, g, 128, 0, c->stream, B.kr, B.vr, fp(b1), fp(b3), p);
+            if (!launched(c, "kv4 ring")) return 0;
+        }
+        return 1;
+    }
+    if (q->op == MINE_KVQ_DEQ) {
+        if (!b0 || !b1 || !b2 || !b3 || q->n < 1 || q->t0 < 0 || q->t0 + q->n > q->cap || q->t0 + q->n > q->dcap) return 0;
+        Kv4Bufs B = kv4_bufs(const_cast<float *>(fp(b0)), const_cast<float *>(fp(b2)), q->KVH, q->cap, q->hd, p.R);
+        p.t0 = q->t0; p.nq = q->nq;
+        __half *ok16 = reinterpret_cast<__half *>(fpw(b1)), *ov16 = reinterpret_cast<__half *>(fpw(b3));
+        const dim3 g((unsigned)((q->n + 7) / 8), (unsigned)q->KVH);
+        if (q->hd == 64) coli_launch(kv4_deqw_k<64>, g, 256, 0, c->stream, ok16, ov16, B.kc, B.kp, B.vc, B.vs, B.kr, B.vr, p, q->n);
+        else if (q->hd == 128) coli_launch(kv4_deqw_k<128>, g, 256, 0, c->stream, ok16, ov16, B.kc, B.kp, B.vc, B.vs, B.kr, B.vr, p, q->n);
+        else coli_launch(kv4_deqw_k<256>, g, 256, 0, c->stream, ok16, ov16, B.kc, B.kp, B.vc, B.vs, B.kr, B.vr, p, q->n);
+        return launched(c, "kv4 deq");
+    }
+    if (q->op != MINE_KVQ_ATTN || !b0 || !b1 || !b2 || !b3 || q->a.S != 1 || q->a.H % q->a.KVH || q->a.hd != q->hd) return 0;
+    const int G = q->a.H / q->a.KVH, hd = q->hd, n = q->a.pos_base + 1;
+    if (q->a.has_gate && !b4) return 0;
+    Kv4Bufs B = kv4_bufs(const_cast<float *>(fp(b1)), const_cast<float *>(fp(b2)), q->KVH, q->cap, hd, p.R);
+    p.H = q->a.H; p.n = n; p.nq = q->nq < n ? q->nq : kv4_front(n, q->win);
+    p.scale = q->a.scale; p.q_off = q->a.q_off; p.q_seg = q->a.q_seg; p.o_off = q->a.o_off;
+    p.has_gate = q->a.has_gate; p.g_off = q->a.g_off; p.g_seg = q->a.g_seg;
+    /* parts: about 16 groups (512 positions) each, as the int8 path's measured best; at most 64 */
+    static int per_env = -1;
+    if (per_env < 0) { const char *e = getenv("KV4_PER"); per_env = e && atoi(e) >= 1 ? atoi(e) : 16; }
+    int NB = (p.nq / KV4_GRP) / per_env; if (NB < 1) NB = 1; if (NB > 64) NB = 64;
+    if (!mkq_scratch(c, (size_t)q->KVH * NB * G * (2 + hd), 0)) return 0;
+    const float *qp = fp(b0);
+    const dim3 grid((unsigned)q->KVH, (unsigned)NB);
+#define KV4_GO(GG, DD) coli_launch(kv4_attn_k<GG, DD>, grid, 128, 0, c->stream, qp, B.kc, B.kp, B.vc, B.vs, B.kr, B.vr, g_mkq_part, p)
+#define KV4_HD(GG) do { if (hd == 64) KV4_GO(GG, 64); else if (hd == 128) KV4_GO(GG, 128); else KV4_GO(GG, 256); } while (0)
+    switch (G) {
+    case 1: KV4_HD(1); break;
+    case 2: KV4_HD(2); break;
+    case 4: KV4_HD(4); break;
+    case 8: KV4_HD(8); break;
+    default: return 0;
+    }
+#undef KV4_HD
+#undef KV4_GO
+    if (!launched(c, "kv4 attention")) return 0;
+    coli_launch(kv4_merge_k, dim3((unsigned)q->a.H), 128, 0, c->stream, g_mkq_part, fpw(b3), b4 ? fp(b4) : nullptr, p, NB);
+    return launched(c, "kv4 merge");
+}
+
 /* the one entry point (CcKvq.op): PUT (b0 dst packed, b1 src), DEQ (b0 src packed, b1 dst float16), SUMM (b0 packed K,
  * b1 summaries), ATTN (b0 q, b1 packed K, b2 packed V, b3 out, b4 gate or NULL, b5 summaries or NULL for every
  * position; quest when b5 and budget_pages > 0) */
 static int cc_mine_kvq(CcBuf *b0, CcBuf *b1, CcBuf *b2, CcBuf *b3, CcBuf *b4, CcBuf *b5, const CcKvq *p) {
     CcCtx *c = live();
+    if (c && p && p->mode == 4) return p->hd >= 64 && p->hd <= 256 && !(p->hd & (p->hd - 1)) ? cc_kv4(c, b0, b1, b2, b3, b4, p) : 0;
     if (!c || !p || (p->mode != 8 && p->mode != 35 && p->mode != 44 && p->mode != 34) || p->hd < 32 || p->hd > 256 || (p->hd & (p->hd - 1))) return 0;
     if (p->op == MINE_KVQ_PUT || p->op == MINE_KVQ_DEQ) {
         if (!b0 || !b1 || p->n < 1 || p->KVH < 1) return 0;

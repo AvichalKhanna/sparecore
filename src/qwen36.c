@@ -1480,6 +1480,9 @@ static inline int64_t q36_kv_at(const Model *m, int layer, int h, int t) {
     int R = q36_kv_rows(m, layer);
     return ((int64_t)h * R + t % R) * m->c.k_head_dim;
 }
+#ifdef KVSIM
+static int64_t q36_kv_at_v(const void *m, int layer, int h, int t) { return q36_kv_at((const Model *)m, layer, h, t); }
+#endif
 /* the ring still holds positions [t0, t1) */
 static int q36_ring_holds(const int *ring_pos, int R, int t0, int t1) {
     if (!ring_pos || !R) return 1;
@@ -1735,6 +1738,9 @@ static inline float *falloc(int64_t n) { return coli_falloc(n); }
 #include "matmul_f32.h"   /* y[S,O] = x[S,I] @ W^T, W [O,I] f32 row-major */
 #include "kv16.h"
 #include "kv_k8v4.h"   /* Q36_KV=k8v4: 8-bit keys, 4-bit values, rotated */
+#ifdef KVSIM
+#include "kvsim.h"
+#endif
 
 /* ---- the KV cache's numbers (kv16.h) ------------------------------------------------
  * K and V are kept as float16: half the RAM of float32, each value clamped to +-65504 and
@@ -7132,6 +7138,11 @@ static void attention(Model *m, Layer *l, int layer, float *x, int S, int pos_ba
     /* the step's K and V as the cache keeps them (float16, q36_kv16), before anything reads them:
      * a row reads the same numbers from here as from the cache */
     if (q36_kv16()) { kv16_round(k, (int64_t)S*KV*kvd); kv16_round(vv, (int64_t)S*KV*kvd); }
+#ifdef KVSIM
+    /* test builds only (kvsim.h): the rows a compressed cache would give back, before anything reads them */
+    if (ks_on() && q36_kv16() && !mr && q36_kv_rows(m, layer) == m->max_t)
+        ks_step(m, q36_kv_at_v, layer, (uint16_t *)m->K[layer], (uint16_t *)m->V[layer], k, vv, S, KV, kvd, pos_base);
+#endif
     const int win = c->win_layer && c->win_layer[layer] ? c->window : 0;
     /* A sliding layer's ring (q36_kv_rows): the step's own rows are read from k/vv, where
      * the cache would have them, and go into the ring after the scores; written first, the
