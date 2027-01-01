@@ -86,12 +86,21 @@ typedef struct { int S, H, KVH, hd, pos_base, cap, q_off, q_row, q_seg, g_off, g
 #define MINE_KVQ_DEQ  2
 #define MINE_KVQ_SUMM 3
 #define MINE_KVQ_ATTN 4
+#define MINE_KVQ_CAPS 5
 typedef struct {
     int op, mode, isv, KVH, hd, cap, t0, n;
     int src_f16; long long src_off, src_row, src_head;
     int dcap;
     CcAttn a;
     int page, budget_pages;
+    /* mode 4 (sc_kv4.cuh: keys 4-bit per channel, values 4-bit rotated, the newest positions float16): the K buffer is
+     * [KVH][cap][hd/2] codes, [KVH][cap/32][2][hd] half (min, step), [KVH][win+32][hd] half ring; the V buffer
+     * [KVH][cap][hd/2] codes, [KVH][cap][hd/32] half scales, [KVH][win+32][hd] half ring (rotated). PUT, DEQ and ATTN
+     * take both: PUT b0 K buffer, b1 K source, b2 V buffer, b3 V source; DEQ b0 K buffer, b1 K float16 out, b2 V buffer,
+     * b3 V float16 out. nq: the positions packed before the call (the rest of what is held is in the ring); a PUT from t0
+     * whose rows [nq', t0) were packed (a rewind) brings them back to the ring first. MINE_KVQ_CAPS (mode 4): 1 when the
+     * backend has it. vlut: the values' levels (0 q4_0, 1 Lloyd-Max). */
+    int nq, win, vlut;
 } CcKvq;
 /* The same with Flint's two (vk_chain.h VkcAttnW's win and sink): a sliding window of win
  * positions (row s sees max(0, pos - win + 1)..pos; 0 = all), and with sink a logit per head
