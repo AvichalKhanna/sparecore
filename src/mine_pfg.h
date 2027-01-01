@@ -294,20 +294,18 @@ static int mine_pfg_ensure(Model *m, int layer, int S) {
     return ok;
 }
 
-/* the read ahead's ring (MINE_PFG_AHEAD_MB of page-locked host memory) is held only while a prompt is read: decoding
- * gets the memory back (the next prompt's first chunk allocates it again) */
+/* decoding holds none of the prompt path's memory: its device buffers (the grouped path's three groups of expert
+ * slots and row buffers) and the read ahead's page-locked ring (160 MB) go back when decoding starts, for the 4 GB
+ * card's tier and a laptop's RAM; the next prompt's first chunk allocates them again (no change in its TTFT measured) */
 static void mine_pfg_ring_drop(void) {
     MinePfg *g = &g_pfg;
     if (g_pj.active) mine_pfg_job_stop();
-    if (!g->ahead || !g->ring_cap) return;
-    if (g->pinned_ring) { for (int i = 0; i < MINE_PFG_RING; i++) if (g->ring[i]) coli_cuda_host_unregister(g->ring[i]); g->pinned_ring = 0; }
-    for (int i = 0; i < MINE_PFG_RING; i++) { mine_aio_free(g->ring[i]); g->ring[i] = NULL; }
-    g->ring_cap = 0;
+    if (g->capR || g->capW || g->ring_cap) mine_pfg_free_all();
 }
 /* moe_ex asks before it collects the routing: this chunk's experts here? */
 static int mine_pfg_able(Model *m, Layer *l, int layer, int S) {
     const int mn = mine_pfg_min_rows();
-    if (S < mn || g_pfg.broken) mine_pfg_ring_drop();   /* decoding: the read ahead stops and its ring goes back to the host */
+    if (S < mn || g_pfg.broken) mine_pfg_ring_drop();   /* decoding: the prompt path lets go of its memory */
     if (!mn || S < mn || g_pfg.broken || !g_gguf) return 0;
     if (l->post_en || m->c.muse || mine_crude_mode() || qq_active()) return 0;   /* paths of their own */
     const GqExp *x = &m->gqx[layer];
