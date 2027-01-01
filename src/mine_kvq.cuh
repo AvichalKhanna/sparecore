@@ -290,6 +290,232 @@ __global__ static void __launch_bounds__(128) mkq_attn_k(const float *__restrict
         if (d == 0) { pb[(size_t)g * (2 + hd)] = M; pb[(size_t)g * (2 + hd) + 1] = L; }
     }
 }
+/* ATTN, part 1 for int8 rows (mode 8), the fast path (MKQ_FAST=0: mkq_attn_k): a warp takes U = 4 positions a step,
+ * each lane's DPL codes of a row in one load (2, 4 or 8 bytes), the U x G dot products' shuffles independent of one
+ * another (mkq_attn_k waited on each position's in turn) and one rescale of the running sums a step. Same parts
+ * as mkq_attn_k, merged by mkq_merge_k. GTX 1650, Qwen3-4B (8 kv heads, G 4, hd 128) at 3K positions: the decode
+ * step's attention was ~5.5 ms of a 25 ms token. */
+template <int DPL> struct MkqVec;
+template <> struct MkqVec<2> { typedef unsigned short T; };
+template <> struct MkqVec<4> { typedef unsigned int T; };
+template <> struct MkqVec<8> { typedef uint2 T; };
+template <int DPL> __device__ __forceinline__ void mkq_unpack8(const unsigned char *r, int lane, float *x) {
+    typedef typename MkqVec<DPL>::T VT;
+    VT v = *reinterpret_cast<const VT *>(r + lane * DPL);
+    const signed char *b = reinterpret_cast<const signed char *>(&v);
+#pragma unroll
+    for (int k = 0; k < DPL; k++) x[k] = (float)b[k];
+}
+template <int G, int DPL>
+__global__ static void __launch_bounds__(128) mkq_attn8_k(const float *__restrict__ q, const unsigned char *__restrict__ kc,
+        const unsigned char *__restrict__ vc, const int *__restrict__ list, const int *__restrict__ cnt,
+        float *__restrict__ part, CcKvq p) {
+    constexpr int U = 4;
+    extern __shared__ float shm[];
+    const int h = blockIdx.x, b = blockIdx.y, NB = gridDim.y, hd = DPL * 32;
+    float (*qs)[256] = reinterpret_cast<float (*)[256]>(shm);
+    mkq_load_q(qs, q, p.a, h, G, p.mode);
+    const int n = p.a.pos_base + 1, lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const float *ks = reinterpret_cast<const float *>(kc + (size_t)p.KVH * p.cap * hd);
+    const float *vs = reinterpret_cast<const float *>(vc + (size_t)p.KVH * p.cap * hd);
+    const int use_list = list != nullptr;
+    const int T = use_list ? cnt[h] * p.page : n;
+    const int per = (T + NB - 1) / NB, w0 = b * per, w1 = min(T, w0 + per);
+    float m[G], l[G], acc[G][DPL], qr[G][DPL];
+#pragma unroll
+    for (int g = 0; g < G; g++) {
+        m[g] = -3.0e38f; l[g] = 0.f;
+#pragma unroll
+        for (int k = 0; k < DPL; k++) { acc[g][k] = 0.f; qr[g][k] = qs[g][lane * DPL + k] * p.a.scale; }
+    }
+    for (int w = w0 + warp * U; w < w1; w += 4 * U) {
+        int t[U]; bool ok[U];
+#pragma unroll
+        for (int u = 0; u < U; u++) {
+            int x = w + u; ok[u] = x < w1; t[u] = x;
+            if (ok[u] && use_list) { t[u] = list[h * MKQ_SEL_MAX + x / p.page] * p.page + x % p.page; ok[u] = t[u] < n; }
+            if (!ok[u]) t[u] = 0;
+        }
+        float kv[U][DPL], vv[U][DPL], ksc[U], vsc[U];
+#pragma unroll
+        for (int u = 0; u < U; u++) {
+            const size_t row = (size_t)h * p.cap + t[u];
+            mkq_unpack8<DPL>(kc + row * hd, lane, kv[u]);
+            mkq_unpack8<DPL>(vc + row * hd, lane, vv[u]);
+            ksc[u] = ks[row]; vsc[u] = vs[row];
+        }
+        float s[U][G];
+#pragma unroll
+        for (int u = 0; u < U; u++)
+#pragma unroll
+            for (int g = 0; g < G; g++) {
+                float a = 0.f;
+#pragma unroll
+                for (int k = 0; k < DPL; k++) a += qr[g][k] * kv[u][k];
+                s[u][g] = a;
+            }
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1)
+#pragma unroll
+            for (int u = 0; u < U; u++)
+#pragma unroll
+                for (int g = 0; g < G; g++) s[u][g] += __shfl_xor_sync(0xffffffffu, s[u][g], off);
+#pragma unroll
+        for (int g = 0; g < G; g++) {
+            float mx = m[g];
+#pragma unroll
+            for (int u = 0; u < U; u++) { s[u][g] = ok[u] ? s[u][g] * ksc[u] : -3.0e38f; mx = fmaxf(mx, s[u][g]); }
+            const float corr = __expf(m[g] - mx);
+            float e[U], el = 0.f;
+#pragma unroll
+            for (int u = 0; u < U; u++) { e[u] = ok[u] ? __expf(s[u][g] - mx) * vsc[u] : 0.f; el += ok[u] ? __expf(s[u][g] - mx) : 0.f; }
+            l[g] = l[g] * corr + el;
+#pragma unroll
+            for (int k = 0; k < DPL; k++) {
+                float a = acc[g][k] * corr;
+#pragma unroll
+                for (int u = 0; u < U; u++) a += e[u] * vv[u][k];
+                acc[g][k] = a;
+            }
+            m[g] = mx;
+        }
+    }
+    __syncthreads();
+    float *wm = shm, *wl = shm + 4 * MKQ_MAXG, *wa = shm + 8 * MKQ_MAXG;
+    if (lane == 0) {
+#pragma unroll
+        for (int g = 0; g < G; g++) { wm[warp * MKQ_MAXG + g] = m[g]; wl[warp * MKQ_MAXG + g] = l[g]; }
+    }
+#pragma unroll
+    for (int g = 0; g < G; g++)
+#pragma unroll
+        for (int k = 0; k < DPL; k++) wa[((size_t)warp * G + g) * hd + lane * DPL + k] = acc[g][k];
+    __syncthreads();
+    float *pb = part + ((size_t)h * NB + b) * G * (2 + hd);
+    for (int i = threadIdx.x; i < G * hd; i += blockDim.x) {
+        const int g = i / hd, d = i % hd;
+        float M = -3.0e38f;
+        for (int k = 0; k < 4; k++) M = fmaxf(M, wm[k * MKQ_MAXG + g]);
+        float L = 0.f, A = 0.f;
+        for (int k = 0; k < 4; k++) {
+            float f = wm[k * MKQ_MAXG + g] > -1.0e38f ? __expf(wm[k * MKQ_MAXG + g] - M) : 0.f;
+            L += wl[k * MKQ_MAXG + g] * f; A += wa[((size_t)k * G + g) * hd + d] * f;
+        }
+        pb[(size_t)g * (2 + hd) + 2 + d] = A;
+        if (d == 0) { pb[(size_t)g * (2 + hd)] = M; pb[(size_t)g * (2 + hd) + 1] = L; }
+    }
+}
+/* the same, 8 lanes a position (DPS = hd / 8 dims a lane, one 8- or 16-byte load of K and of V): a warp's four
+ * groups take four positions at once, so a score's sum takes 3 shuffles shared by four positions (mkq_attn8_k: 5
+ * shuffles a position, the 32 lanes of one) and the exponentials are a quarter of the warp's instructions. Each
+ * group keeps its own running (m, l, acc), joined across the groups at the end. For G * DPS <= 64 (accumulators a
+ * lane): Qwen3 4B/8B (G 4, hd 128), hd 64 models. */
+template <int DPS> struct MkqVecS;
+template <> struct MkqVecS<8> { typedef uint2 T; };
+template <> struct MkqVecS<16> { typedef uint4 T; };
+template <int G, int DPS>
+__global__ static void __launch_bounds__(128) mkq_attn8g_k(const float *__restrict__ q, const unsigned char *__restrict__ kc,
+        const unsigned char *__restrict__ vc, const int *__restrict__ list, const int *__restrict__ cnt,
+        float *__restrict__ part, CcKvq p) {
+    typedef typename MkqVecS<DPS>::T VT;
+    extern __shared__ float shm[];
+    const int h = blockIdx.x, b = blockIdx.y, hd = DPS * 8;
+    float (*qs)[256] = reinterpret_cast<float (*)[256]>(shm);
+    mkq_load_q(qs, q, p.a, h, G, p.mode);
+    const int n = p.a.pos_base + 1, lane = threadIdx.x & 31, warp = threadIdx.x >> 5, grp = lane >> 3, sub = lane & 7;
+    const float *ks = reinterpret_cast<const float *>(kc + (size_t)p.KVH * p.cap * hd);
+    const float *vs = reinterpret_cast<const float *>(vc + (size_t)p.KVH * p.cap * hd);
+    const int use_list = list != nullptr;
+    const int T = use_list ? cnt[h] * p.page : n;
+    const int per = (T + gridDim.y - 1) / gridDim.y, w0 = b * per, w1 = min(T, w0 + per);
+    float m[G], l[G], acc[G][DPS], qr[G][DPS];
+#pragma unroll
+    for (int g = 0; g < G; g++) {
+        m[g] = -3.0e38f; l[g] = 0.f;
+#pragma unroll
+        for (int k = 0; k < DPS; k++) { acc[g][k] = 0.f; qr[g][k] = qs[g][sub * DPS + k] * p.a.scale; }
+    }
+    for (int w = w0 + warp * 4 + grp; w - grp < w1; w += 16) {
+        bool ok = w < w1; int t = ok ? w : w0;
+        if (ok && use_list) { t = list[h * MKQ_SEL_MAX + w / p.page] * p.page + w % p.page; if (t >= n) { ok = false; t = 0; } }
+        const size_t row = (size_t)h * p.cap + t;
+        VT kraw = *reinterpret_cast<const VT *>(kc + row * hd + sub * DPS);
+        VT vraw = *reinterpret_cast<const VT *>(vc + row * hd + sub * DPS);
+        const float ksc = ks[row], vsc = vs[row];
+        const signed char *kb = reinterpret_cast<const signed char *>(&kraw), *vb = reinterpret_cast<const signed char *>(&vraw);
+        float kv[DPS], vv[DPS];
+#pragma unroll
+        for (int k = 0; k < DPS; k++) { kv[k] = (float)kb[k]; vv[k] = (float)vb[k]; }
+        float s[G];
+#pragma unroll
+        for (int g = 0; g < G; g++) {
+            float a = 0.f;
+#pragma unroll
+            for (int k = 0; k < DPS; k++) a += qr[g][k] * kv[k];
+            s[g] = a;
+        }
+#pragma unroll
+        for (int off = 1; off < 8; off <<= 1)
+#pragma unroll
+            for (int g = 0; g < G; g++) s[g] += __shfl_xor_sync(0xffffffffu, s[g], off);
+        if (ok) {
+#pragma unroll
+            for (int g = 0; g < G; g++) {
+                const float x = s[g] * ksc, mn = fmaxf(m[g], x), corr = __expf(m[g] - mn), e = __expf(x - mn);
+                l[g] = l[g] * corr + e;
+                const float ev = e * vsc;
+#pragma unroll
+                for (int k = 0; k < DPS; k++) acc[g][k] = acc[g][k] * corr + ev * vv[k];
+                m[g] = mn;
+            }
+        }
+    }
+    /* the four groups joined (lanes sub, sub + 8, + 16, + 24 hold the same dims) */
+#pragma unroll
+    for (int off = 8; off < 32; off <<= 1)
+#pragma unroll
+        for (int g = 0; g < G; g++) {
+            const float m2 = __shfl_xor_sync(0xffffffffu, m[g], off), l2 = __shfl_xor_sync(0xffffffffu, l[g], off);
+            const float mn = fmaxf(m[g], m2);
+            const float f1 = m[g] > -1.0e38f ? __expf(m[g] - mn) : 0.f, f2 = m2 > -1.0e38f ? __expf(m2 - mn) : 0.f;
+#pragma unroll
+            for (int k = 0; k < DPS; k++) { const float a2 = __shfl_xor_sync(0xffffffffu, acc[g][k], off); acc[g][k] = acc[g][k] * f1 + a2 * f2; }
+            l[g] = l[g] * f1 + l2 * f2; m[g] = mn;
+        }
+    __syncthreads();
+    float *wm = shm, *wl = shm + 4 * MKQ_MAXG, *wa = shm + 8 * MKQ_MAXG;
+    if (lane == 0) {
+#pragma unroll
+        for (int g = 0; g < G; g++) { wm[warp * MKQ_MAXG + g] = m[g]; wl[warp * MKQ_MAXG + g] = l[g]; }
+    }
+    if (grp == 0)
+#pragma unroll
+        for (int g = 0; g < G; g++)
+#pragma unroll
+            for (int k = 0; k < DPS; k++) wa[((size_t)warp * G + g) * hd + sub * DPS + k] = acc[g][k];
+    __syncthreads();
+    float *pb = part + ((size_t)h * gridDim.y + b) * G * (2 + hd);
+    for (int i = threadIdx.x; i < G * hd; i += blockDim.x) {
+        const int g = i / hd, d = i % hd;
+        float M = -3.0e38f;
+        for (int k = 0; k < 4; k++) M = fmaxf(M, wm[k * MKQ_MAXG + g]);
+        float L = 0.f, A = 0.f;
+        for (int k = 0; k < 4; k++) {
+            float f = wm[k * MKQ_MAXG + g] > -1.0e38f ? __expf(wm[k * MKQ_MAXG + g] - M) : 0.f;
+            L += wl[k * MKQ_MAXG + g] * f; A += wa[((size_t)k * G + g) * hd + d] * f;
+        }
+        pb[(size_t)g * (2 + hd) + 2 + d] = A;
+        if (d == 0) { pb[(size_t)g * (2 + hd)] = M; pb[(size_t)g * (2 + hd) + 1] = L; }
+    }
+}
+typedef void (*MkqAttnFn)(const float *, const unsigned char *, const unsigned char *, const int *, const int *, float *, CcKvq);
+/* MKQ_GROUPS=0: the 32-lanes-a-position kernel for every shape */
+static int mkq_groups_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("MKQ_GROUPS"); v = !(e && *e == '0'); } return v; }
+template <int G, int DPL> static MkqAttnFn mkq_fast_kernel(void) {
+    if constexpr (G * DPL * 4 <= 64 && (DPL == 2 || DPL == 4)) { if (mkq_groups_on()) return mkq_attn8g_k<G, DPL * 4>; }
+    return mkq_attn8_k<G, DPL>;
+}
+static int mkq_fast_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("MKQ_FAST"); v = !(e && *e == '0'); } return v; }
 /* ATTN, part 2: grid (H), block 128: the NB parts of head hq merged, rotated back (mode 35), gated, written */
 __global__ static void mkq_merge_k(const float *__restrict__ part, float *__restrict__ o, const float *__restrict__ gt, CcKvq p, int NB) {
     __shared__ float x[256];
@@ -371,7 +597,12 @@ static int cc_mine_kvq(CcBuf *b0, CcBuf *b1, CcBuf *b2, CcBuf *b3, CcBuf *b4, Cc
     const int quest = b5 && p->budget_pages > 0 && p->page > 0 && (n + p->page - 1) / p->page > p->budget_pages;
     if (quest && (n + p->page - 1) / p->page > MKQ_SEL_MAX) return 0;
     const int T = quest ? p->budget_pages * p->page : n;
-    int NB = T / 256; if (NB < 1) NB = 1; if (NB > 32) NB = 32;
+    /* the fast path's parts: about 512 positions each (measured on the GTX 1650 at 3K positions, Qwen3-4B's shape:
+     * 82 us a layer against 101-219 for 128-3050; more blocks cost more in their joins than they gain) */
+    const int fast = p->mode == 8 && mkq_fast_on();
+    static int per_env = -1;
+    if (per_env < 0) { const char *e = getenv("MKQ_PER"); per_env = e && atoi(e) >= 32 ? atoi(e) : 512; }
+    int NB = fast ? T / per_env : T / 256; if (NB < 1) NB = 1; if (NB > (fast ? 64 : 32)) NB = fast ? 64 : 32;
     if (!mkq_scratch(c, (size_t)KVH * NB * G * (2 + hd), (size_t)KVH * MKQ_SEL_MAX + KVH)) return 0;
     int *list = nullptr, *cnt = nullptr;
     if (quest) {
@@ -388,7 +619,7 @@ static int cc_mine_kvq(CcBuf *b0, CcBuf *b1, CcBuf *b2, CcBuf *b3, CcBuf *b4, Cc
     if (sm > 48 * 1024) return 0;
     const unsigned char *kp = reinterpret_cast<const unsigned char *>(fp(b1)), *vp = reinterpret_cast<const unsigned char *>(fp(b2));
     const dim3 grid((unsigned)KVH, (unsigned)NB);
-#define MKQ_GO(GG, DD) do { auto kf = mkq_attn_k<GG, DD>; \
+#define MKQ_GO(GG, DD) do { auto kf = fast ? mkq_fast_kernel<GG, DD>() : mkq_attn_k<GG, DD>; \
         cudaFuncSetAttribute(kf, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sm); \
         coli_launch(kf, grid, 128, sm, c->stream, fp(b0), kp, vp, list, cnt, g_mkq_part, *p); } while (0)
 #define MKQ_HD(GG) do { if (hd == 64) MKQ_GO(GG, 2); else if (hd == 128) MKQ_GO(GG, 4); else MKQ_GO(GG, 8); } while (0)

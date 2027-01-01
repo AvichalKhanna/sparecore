@@ -341,27 +341,86 @@ def best_local_model(args):
     return None, None
 
 
+def profile_summary(snap):
+    """The device profile in a few lines (profiler.snapshot: read on this PC, nothing sent anywhere)."""
+    ram = snap["ram"]
+    say(f"  Processor  {snap['cpu']['name']}")
+    say(f"  RAM        {gb(ram['total'])} ({gb(ram['free'])} free now)")
+    for g in snap.get("gpus") or []:
+        vram = g.get("total") or 0
+        say(f"  GPU        {g.get('name', 'unknown')}" + (f", {gb(vram)}" if vram else ""))
+    if not snap.get("gpus"):
+        say("  GPU        none the engine can use (the processor runs the model)")
+    free = max([profiler.disk_free(models_dir())] + [f for _, f in profiler.drives()])
+    say(f"  Disk       {gb(free)} free on the roomiest drive")
+
+
+def suggest_models(args, snap, limit=3):
+    """Catalog models that run on this PC now and fit the disk: the biggest that fits first (the most capable),
+    then smaller ones."""
+    free = max([profiler.disk_free(models_dir())] + [f for _, f in profiler.drives()])
+    good = []
+    for m in catalog():
+        try:
+            plan = planner.make_plan(m["facts"], snap, use_gpu=not args.cpu, backends=backends(), igpu=args.igpu)
+        except Exception:
+            continue
+        if plan["ok"] and disk_needed(m["size"], m["facts"]) <= free:
+            good.append(m)
+    good.sort(key=lambda m: -m["size"])
+    return good[:limit]
+
+
 def start_command(args):
-    """sparecore start: what the installer runs at the end. The commands, then the harness with the best model
-    on this PC; with none, it offers a small download."""
-    show_commands()
+    """sparecore start (the installer runs it) and a first plain `sparecore`: the device profile, then the
+    harness with a model on this PC, or a choice of downloads that fit it."""
     if args.model:
         return harness_command(args)
+    say("Checking this PC (read here, nothing is sent anywhere)...")
+    snap = profiler.snapshot(gpu=not args.cpu, backends=backends())
+    profile_summary(snap)
     name, why = best_local_model(args)
     if name:
-        say(f"Starting {why} in sparecore harness. Ctrl+C or /exit leaves; /models shows more models.")
+        say(f"\nStarting {why} in sparecore harness. Ctrl+C or /exit leaves; /models shows more models.")
         args.model = name
         return harness_command(args)
-    small = next((m for m in catalog() if m["id"] == "qwen3-0.6b"), catalog()[0])
-    say("No model the engine runs was found on this PC.")
-    if not sys.stdin or not sys.stdin.isatty():
-        say(f"Start with: sparecore harness {small['id']}   ({gb(small['size'])})")
+    picks = suggest_models(args, snap)
+    say("\nNo model the engine runs was found on this PC.")
+    if not picks:
+        say("None of the models in sparecore list fits this PC right now (free some RAM or disk and try again).")
         return None
-    if ask(f"Download {small['id']} ({gb(small['size'])}, to check that it works) and start it?", False):
-        args.model, args.yes = small["id"], True
+    say("These fit this PC:")
+    for i, m in enumerate(picks, 1):
+        tag = "  (recommended)" if i == 1 else ""
+        say(f"  {i}. {m['id']:18} {gb(m['size']):>8}  {m['name']}: {m['about']}{tag}")
+    if not sys.stdin or not sys.stdin.isatty():
+        say(f"Start with: sparecore harness {picks[0]['id']}")
+        return None
+    while True:
+        try:
+            got = input(f"Download which one? [1-{len(picks)}, Enter for 1, q to skip] ").strip().lower()
+        except EOFError:
+            got = "q"
+        if got in ("q", "n", "no", "skip"):
+            say(f"Later: sparecore harness {picks[0]['id']}   or sparecore list for every model.")
+            return None
+        if got == "" or (got.isdigit() and 1 <= int(got) <= len(picks)):
+            choice = picks[int(got or 1) - 1]
+            break
+        say("Type a number from the list.")
+    args.model, args.yes = choice["id"], True
+    return harness_command(args)
+
+
+def default_command(args):
+    """A plain `sparecore`: the harness with the model used last; the first time, the setup (start_command)."""
+    have, last = installed(), config().get("last")
+    if last and last in have:
+        say(f"Starting {last} (used last time). sparecore help lists every command.")
+        args.model = last
         return harness_command(args)
-    say("Later: sparecore harness qwen3.6 (12.6 GB) or sparecore list for what fits this PC.")
-    return None
+    args.model = None
+    return start_command(args)
 
 
 SPLIT = re.compile(r"(.*)-(\d{5})-of-(\d{5})\.gguf")
@@ -507,7 +566,7 @@ def resolve(name, args):
 def check_fit(facts, args):
     def plan_now():
         return planner.make_plan(facts, profiler.snapshot(gpu=not args.cpu, backends=backends()), use_gpu=not args.cpu,
-                                 backends=backends(), igpu=args.igpu)
+                                 backends=backends(), igpu=args.igpu, ctx=getattr(args, "ctx", None))
     plan = plan_now()
     if plan["short"] and not args.force and not args.dry_run and programs.offer(say):
         time.sleep(1)   # Windows takes a moment to hand the memory back
@@ -550,7 +609,9 @@ def plan_start(args):
     folder = resolve(args.model, args)
     info = read_json(folder / MARK, {}) or {}
     source = model_file(folder)
-    facts = info.get("facts") or read_facts(source)
+    facts = info.get("facts") or {}
+    if "kv_token_bytes" not in facts:   # facts saved before the planner sized the conversations by their KV cache
+        facts = read_facts(source)
     engine = engine_path()
     if not engine.is_file():
         raise Stop(f"{engine} is missing: " + (f"run {BUILD} first." if (ROOT / "src").is_dir() else "install again."))
@@ -616,6 +677,9 @@ def run(args):
         settings["Q36_MAXT"] = str(args.ctx)
     for key, value in settings.items():
         os.environ.setdefault(key, value)   # what the user set wins
+    if plan.get("multi", 1) <= 1 and os.environ.get("COLI_KV_SLOTS", "1") not in ("", "0", "1"):
+        say("One conversation at a time: the model does not fit the GPU whole (several at once need it there)")
+        os.environ["COLI_KV_SLOTS"] = "1"
     threading.Thread(target=announce, args=(args.port, name), daemon=True).start()
     # --cap 0: the engine sizes its expert cache itself, from RAM_GB
     sys.argv = ["openai_server.py", "--model", str(folder), "--engine", str(engine), "--host", "127.0.0.1",
@@ -1233,7 +1297,7 @@ def parser():
     ap = argparse.ArgumentParser(prog="sparecore", description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--version", action="version", version=f"SpareCore engine {version()}")
-    ap.set_defaults(call=show_commands, yes=False, link=False, cpu=False, igpu=False, force=False, dry_run=False, port=8080, ctx=None,
+    ap.set_defaults(call=default_command, model=None, yes=False, link=False, cpu=False, igpu=False, force=False, dry_run=False, port=8080, ctx=None,
                     rest=[])
     sub = ap.add_subparsers(metavar="COMMAND")
     for command, call, about in (("run", run, "start a model"),
@@ -1288,11 +1352,11 @@ def main(argv=None):
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(errors="replace")   # a console that cannot print a character
     args, rest = parser().parse_known_args(argv)
-    if rest and args.call not in (run, chat_command, harness_command, start_command):
+    if rest and args.call not in (run, chat_command, harness_command, start_command, default_command):
         parser().error(f"unknown option {rest[0]}")
     args.rest = rest   # openai_server.py's own options (--api-key, --model-id, ...)
     try:
-        if args.call in (run, chat_command, harness_command, start_command, show_commands):
+        if args.call in (run, chat_command, harness_command, start_command, show_commands, default_command):
             update_notice()
         args.call(args)
     except (Stop, hf_download.DownloadError) as stop:

@@ -189,6 +189,16 @@ COLI_CUDA_DLLEXPORT int coli_cuda_pfgx_mark(int device, int slot);
 COLI_CUDA_DLLEXPORT int coli_cuda_pfgx_gate(int device, int slot);
 COLI_CUDA_DLLEXPORT int coli_cuda_pfgx_release(int device, int slot);
 COLI_CUDA_DLLEXPORT int coli_cuda_pfgx_sent(int device, int slot);
+COLI_CUDA_DLLEXPORT int coli_cuda_pfgx_done(int device, int slot);
+COLI_CUDA_DLLEXPORT int coli_cuda_pfgx_reuse(int device, int slot);
+/* mine (MINE_PFG, grouped): several routed experts a launch, the rows sorted by expert (sc_mmq_moe.cuh) */
+COLI_CUDA_DLLEXPORT int coli_cuda_pfgm_has(int fmt);
+COLI_CUDA_DLLEXPORT int coli_cuda_pfgm_xq(int device, const float *x_dev, int S, int D, int8_t *xq_dev, float *xd_dev);
+COLI_CUDA_DLLEXPORT int coli_cuda_pfgm_group(int device, int n, const void *const *w, size_t off_d, int fmt_gu, int fmt_d, int D, int I,
+                                             const int *r, const int *xrow, const int8_t *xq, const float *xd, float *gu,
+                                             int8_t *hq, float *hd, float *y);
+COLI_CUDA_DLLEXPORT int coli_cuda_pfgm_combine(int device, const float *y, const int *pos, const float *wt, int K, int D, int S, int p0, int p1,
+                                               float *out, int first);
 /* mine (MINE_ZGPU): page-locked and mapped, for kernels that read RAM in place; and a GGUF
  * block tensor over such bytes (0 when the rows would need padding). Free with
  * coli_cuda_tensor_free (the bytes stay the caller's). */
@@ -368,6 +378,8 @@ COLI_CUDA_DLLEXPORT int coli_cuda_attention_project_ragged(ColiCudaTensor *kv_b,
 
 COLI_CUDA_DLLEXPORT void coli_cuda_tensor_free(ColiCudaTensor *tensor);
 COLI_CUDA_DLLEXPORT size_t coli_cuda_tensor_bytes(const ColiCudaTensor *tensor);
+/* the tensor is only ever multiplied (an lm_head): the library may keep it in a layout of its own. 1: it did */
+COLI_CUDA_DLLEXPORT int coli_cuda_tensor_head_only(ColiCudaTensor *tensor);
 COLI_CUDA_DLLEXPORT size_t coli_cuda_alloc_footprint(size_t bytes);
 COLI_CUDA_DLLEXPORT size_t coli_cuda_tensor_vram(const ColiCudaTensor *tensor);
 COLI_CUDA_DLLEXPORT int coli_cuda_tensor_device(const ColiCudaTensor *tensor);

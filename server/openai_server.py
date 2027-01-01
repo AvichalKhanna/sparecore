@@ -1493,6 +1493,37 @@ ARCH = "glm"   # set in main(): a family id from family_registry (glm | inkling 
 # that keeps its thinking. None means "the family's own", which is what every other
 # checkpoint is. Only rendering follows it; what the engine can do (images) stays ARCH's.
 CHAT_FLAVOR = None
+# A Qwen3 checkpoint whose template writes its calls as JSON (Qwen3-2507: <tool_call>{"name": ..., "arguments": ...}
+# </tool_call>), not as Qwen3.6's <function=...> XML. It rides the qwen36 family (same ChatML, same parser after a
+# conversion), but its prompt must be its own: given Qwen3.6's XML declaration and reminder block, Qwen3-4B-Instruct-2507
+# answered "hey" with recall, list_dir, two read_files and an edit_file (1 January 2027, sparecore harness).
+QWEN_JSON_CALLS = False
+QWEN_JSON_CUE = None   # such a template's generation cue after "<|im_start|>assistant\n" ("" or "<think>\n"); None: the family's
+
+
+def detect_qwen_json_calls(family_id, model_dir):
+    """(json calls, the generation cue) from the checkpoint's own template; (False, None) for any other."""
+    if family_id != "qwen36" or not model_dir:
+        return False, None
+    for name in ("chat_template.jinja", "tokenizer_config.json"):
+        try:
+            text = (Path(model_dir) / name).read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+        if name.endswith(".json"):
+            try:
+                text = json.loads(text).get("chat_template") or ""
+            except (ValueError, AttributeError):
+                continue
+            if not isinstance(text, str):
+                continue
+        if "return a json object with function name and arguments" not in text:
+            continue
+        if "enable_thinking" in text:   # a hybrid Qwen3: the family's cue (an empty think block when off)
+            return True, None
+        cue = text[text.rfind("add_generation_prompt"):]
+        return True, "<think>\n" if "<think>" in cue else ""
+    return False, None
 
 
 def chat_flavor():
@@ -2364,7 +2395,9 @@ def render_chat_qwen(messages, enable_thinking=False, reasoning_effort=None, too
             block += forced_tool_instruction(forced)
         elif tool_choice == "required":
             block += TOOL_CHOICE_REQUIRED_INSTRUCTION
-        if system_text:
+        if QWEN_JSON_CALLS:   # its template: the client's system text first, then the tool block
+            block = (system_text + "\n\n" if system_text else "") + block
+        elif system_text:
             block += "\n\n" + system_text
         parts.append(f"<|im_start|>system\n{block}<|im_end|>\n")
     elif start:
@@ -2422,7 +2455,10 @@ def render_chat_qwen(messages, enable_thinking=False, reasoning_effort=None, too
                 if "</think>" in text:
                     reasoning = text.split("</think>")[0].rstrip("\n").split("<think>")[-1].lstrip("\n")
                     text = text.split("</think>")[-1].lstrip("\n")
-            if preserve_thinking or index > last_query:
+            # a JSON-call template (Qwen3-2507) writes the block after the query only on the last message or one
+            # that has reasoning; Qwen3.6's on every one
+            json_skip = QWEN_JSON_CALLS and index != len(messages) - 1 and not reasoning.strip()
+            if (preserve_thinking or index > last_query) and not json_skip:
                 rendered = f"<think>\n{reasoning.strip()}\n</think>\n\n{text}"
             else:
                 rendered = text
@@ -2434,7 +2470,10 @@ def render_chat_qwen(messages, enable_thinking=False, reasoning_effort=None, too
         parts.append(f"<|im_start|>{role}\n{text}<|im_end|>\n")
     if add_generation_prompt:
         parts.append("<|im_start|>assistant\n")
-        parts.append("<think>\n" if enable_thinking else "<think>\n\n</think>\n\n")
+        if QWEN_JSON_CALLS and QWEN_JSON_CUE is not None:
+            parts.append(QWEN_JSON_CUE)
+        else:
+            parts.append("<think>\n" if enable_thinking else "<think>\n\n</think>\n\n")
     return "".join(parts)
 
 
@@ -2453,8 +2492,18 @@ def render_chat_qwen(messages, enable_thinking=False, reasoning_effort=None, too
 QWEN_TOOL_PREAMBLE = ("\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT>")
 
 
+QWEN_JSON_TOOLS_HEAD = ("# Tools\n\nYou may call one or more functions to assist with the user query.\n\n"
+                        "You are provided with function signatures within <tools></tools> XML tags:\n<tools>")
+QWEN_JSON_TOOLS_TAIL = ("\n</tools>\n\nFor each function call, return a json object with function name and arguments "
+                        "within <tool_call></tool_call> XML tags:\n<tool_call>\n{\"name\": <function-name>, "
+                        "\"arguments\": <args-json-object>}\n</tool_call>")
+
+
 def _qwen_tool_block(tools):
     """The `# Tools` system section, byte-identical to the template's."""
+    if QWEN_JSON_CALLS:
+        return (QWEN_JSON_TOOLS_HEAD + "".join("\n" + json.dumps(t, ensure_ascii=False, separators=(", ", ": "))
+                                               for t in tools) + QWEN_JSON_TOOLS_TAIL)
     lines = ["# Tools\n\nYou have access to the following functions:\n\n<tools>"]
     for tool in tools:
         lines.append("\n" + json.dumps(tool, ensure_ascii=False, separators=(", ", ": ")))
@@ -2483,6 +2532,13 @@ def _qwen_tool_calls(tool_calls, has_content, index):
         if not isinstance(name, str) or not name:
             raise APIError(400, "`function.name` must be a non-empty string.",
                            f"messages.{index}.tool_calls.{position}.function.name")
+        if QWEN_JSON_CALLS:   # the template: a newline before each call but a first with no text before it
+            args = fn.get("arguments", "")
+            if not isinstance(args, str):
+                args = json.dumps(args if args is not None else {}, ensure_ascii=False, separators=(", ", ": "))
+            lead = "\n" if (position or has_content) else ""
+            out.append(f'{lead}<tool_call>\n{{"name": "{name}", "arguments": {args or "{}"}}}\n</tool_call>')
+            continue
         lead = ("\n\n" if has_content else "") if position == 0 else "\n"
         out.append(f"{lead}<tool_call>\n<function={name}>\n")
         args = fn.get("arguments", "")
@@ -3390,7 +3446,48 @@ def _qwen_fix_closings(reply):
     return QWEN_BLOCK_RE.sub(mend, reply or "")
 
 
+def _qwen_json_to_xml(reply):
+    """A JSON-call checkpoint's <tool_call>{"name": ..., "arguments": {...}}</tool_call> blocks in Qwen3.6's XML form,
+    which parse_qwen_tool_calls reads (each value as the XML template writes it: a string as-is, anything else as
+    JSON, so the schema's types come back the same). A block that is not one whole JSON object stays as written."""
+    out, at, dec = [], 0, json.JSONDecoder()
+    while True:
+        start = reply.find("<tool_call>", at)
+        if start < 0:
+            break
+        body = start + len("<tool_call>")
+        while body < len(reply) and reply[body] in " \t\r\n":
+            body += 1
+        try:
+            obj, end = dec.raw_decode(reply, body)
+        except ValueError:
+            break
+        close = reply.find("</tool_call>", end)
+        if (close < 0 or reply[end:close].strip() or not isinstance(obj, dict)
+                or not isinstance(obj.get("name"), str)):
+            break
+        args = obj.get("arguments", obj.get("parameters", {}))
+        if isinstance(args, str):
+            try:
+                args = json.loads(args)
+            except ValueError:
+                break
+        if not isinstance(args, dict):
+            break
+        xml = [f"<tool_call>\n<function={obj['name']}>\n"]
+        for key, value in args.items():
+            text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
+            xml.append(f"<parameter={key}>\n{text}\n</parameter>\n")
+        xml.append("</function>\n</tool_call>")
+        out.append(reply[at:start] + "".join(xml))
+        at = close + len("</tool_call>")
+    out.append(reply[at:])
+    return "".join(out)
+
+
 def parse_qwen_tool_calls(reply, tools=None, *, strip_text=True):
+    if QWEN_JSON_CALLS and "<tool_call>" in reply:
+        reply = _qwen_json_to_xml(reply)
     """Parse Qwen's XML-ish calls back into OpenAI `tool_calls`.
 
     Values are returned as strings, which is what the template feeds in: it
@@ -3528,7 +3625,7 @@ class QwenToolStream:
         self.lkey = None
         self.lraw = []
         self.lstr = False
-        self.ldead = emit_call is None
+        self.ldead = emit_call is None or QWEN_JSON_CALLS   # the live parse reads the XML form only
         self.lschema, self.lroots = {}, {}
         for tool in (tools or []):
             fn = tool.get("function", tool) if isinstance(tool, dict) else {}
@@ -5900,10 +5997,11 @@ def tune_chat_prompt(model, text):
     token there: no decode speed, and the tune failed (#2590). Qwen3.6 with thinking off
     gets the template's pre-closed block, a state it was trained on (the bare
     `assistant\n` is not, render_chat_qwen). Sets ARCH and CHAT_FLAVOR as a server does."""
-    global ARCH, CHAT_FLAVOR
+    global ARCH, CHAT_FLAVOR, QWEN_JSON_CALLS, QWEN_JSON_CUE
     family = resolve_model(model).descriptor
     ARCH = family.id
     CHAT_FLAVOR = detect_chat_flavor(family.id, model)
+    QWEN_JSON_CALLS, QWEN_JSON_CUE = detect_qwen_json_calls(family.id, model)
     effort = default_reasoning_effort()
     thinking = effort not in (None, "none") and template_thinks()
     return render_chat_for_arch([{"role": "user", "content": text}], thinking, effort)
@@ -11752,9 +11850,10 @@ def serve(model, host="127.0.0.1", port=8000, model_id=None, api_key=None,
     previous_sigterm = signal.getsignal(signal.SIGTERM)
     try:
         family = pending_family or resolve_model(model).descriptor
-        global ARCH, CHAT_FLAVOR
+        global ARCH, CHAT_FLAVOR, QWEN_JSON_CALLS, QWEN_JSON_CUE
         ARCH = family.id
         CHAT_FLAVOR = detect_chat_flavor(family.id, model)
+        QWEN_JSON_CALLS, QWEN_JSON_CUE = detect_qwen_json_calls(family.id, model)
         if CHAT_FLAVOR:
             print(f"[gateway] {family.id} engine, {CHAT_FLAVOR} chat template "
                   "(from the checkpoint's chat_template.jinja)", file=sys.stderr)

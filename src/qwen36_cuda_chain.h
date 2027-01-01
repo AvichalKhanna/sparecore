@@ -1202,6 +1202,17 @@ static int q36cc_mirror(Q36CChain *ch, Model *m, int upto) {
     ch->cap = cap; ch->host_cap = m->kv_cap;
     return 1;
 }
+/* The scratch's row buffers let go (the prompt's chunk shrinking): cc_reserve keeps every buffer a refused size
+ * already grew, so a 2048-row attempt that failed at its MLP rows left ~0.3 GB held and every smaller chunk was
+ * refused too (Qwen3-4B on a 4 GB GTX 1650, the harness's 4218-token prompt at 8192 positions: the engine gone) */
+static void q36cc_rows_drop(Q36CChain *ch) {
+    CcBuf **b[] = {&ch->x, &ch->nrm, &ch->tmp, &ch->q, &ch->k, &ch->v, &ch->ctx, &ch->qkvz, &ch->ab, &ch->cv, &ch->dny,
+                   &ch->h2, &ch->lg, &ch->gs, &ch->us, &ch->hs, &ch->ds, &ch->sgd, &ch->h2d, &ch->lgd, &ch->kvd, &ch->routed,
+                   &ch->cs, &ch->csd, &ch->agb, &ch->lat, &ch->latd, &ch->hdx};
+    cc_finish();
+    for (size_t k = 0; k < sizeof b / sizeof *b; k++) { cc_free(*b[k]); *b[k] = NULL; }
+    ch->rows = 0;
+}
 static int q36cc_scratch(Q36CChain *ch, Model *m, int rows) {
     Cfg *c = &m->c; int D = q36_eh(c) > c->hidden ? q36_eh(c) : c->hidden;   /* the routed sum's width */
     if (ch->pend_books && rows > ch->rows) q36cc_dm_flush_books(ch, m);
@@ -1349,8 +1360,14 @@ static void q36cc_places_plan_at_tier(Model *m) {
     qt_reserve_fn(q36cc_places_reserve);
 }
 /* room for `bytes` more (and 512 MiB): the least recently used places' KV mirrors go first */
+/* what the device keeps free past the conversations' state (a prompt chunk's scratch): SC_CONV_SPARE_MB, 512 */
+static size_t q36cc_conv_spare(void) {
+    static long mb = -1;
+    if (mb < 0) { const char *e = getenv("SC_CONV_SPARE_MB"); mb = e && *e ? atol(e) : 512; if (mb < 0) mb = 0; }
+    return (size_t)mb << 20;
+}
 static int q36cc_conv_room(Q36CChain *ch, Model *m, int keep, size_t bytes) {
-    const size_t margin = (size_t)512 << 20;
+    const size_t margin = q36cc_conv_spare();
     while (q36cc_conv_avail(ch) < bytes + margin) {
         int k = -1;
         for (int j = 0; j < ch->nconv; j++) {
@@ -1411,7 +1428,7 @@ static int q36cc_conv_new(Q36CChain *ch, Model *m) {
     if (coli_kv_plan()) cap0 = q36cc_plan_cap(ch, m, m->kv_cap, m->kv_cap < Q36CC_CONV_ROWS ? m->kv_cap : Q36CC_CONV_ROWS, 0);
     size_t need = dn + q36cc_conv_kv_bytes(m, cap0), avail = q36cc_free_bytes(ch);
     Q36ccConv v = {.slot = -1, .dn_where = Q36CC_HOST};
-    int ok = need + ((size_t)512 << 20) <= avail;
+    int ok = need + q36cc_conv_spare() <= avail;
     if (ok) {
         v.rec = calloc(L, sizeof *v.rec); v.ring = calloc(L, sizeof *v.ring);
         v.kc = calloc(L, sizeof *v.kc); v.vc = calloc(L, sizeof *v.vc);
@@ -1743,8 +1760,14 @@ static int q36cc_prof_on(void) {
     if (g_qp_on < 0) { const char *e = getenv("Q36CC_PROF"); g_qp_on = e && *e == '1'; }
     return g_qp_on;
 }
+/* Q36CC_PROF_ROWS=k: the steps of exactly k rows instead (a decode step of k conversations) */
+static int q36cc_prof_rows(int n) {
+    static int k = -2;
+    if (k == -2) { const char *e = getenv("Q36CC_PROF_ROWS"); k = e && *e ? atoi(e) : -1; }
+    return k > 0 ? n == k : n >= 64;
+}
 static int q36cc_cut(Q36CChain *ch, int b, int ok, int n) {
-    if (!ok || n < 64 || !q36cc_prof_on()) return ok;
+    if (!ok || !q36cc_prof_rows(n) || !q36cc_prof_on()) return ok;
     ok = cc_submit(1) && q36cc_frame_begin(ch);
     const double t = tm_now();
     g_qp[b] += t - g_qp_t; g_qp_t = t;
@@ -1955,7 +1978,7 @@ static int q36cc_attention_mx(Q36CChain *ch, Model *m, Layer *l, int i, int n, i
     int H = c->q_heads, KV = c->kv_heads, hd = c->head_dim, qdim = c->q_head_dim, kvd = c->k_head_dim;
     int qo = H * qdim, kvo = KV * kvd, gate_dim = qdim > hd ? qdim - hd : 0;
     const int win = c->win_layer && c->win_layer[i] ? c->window : 0, R = q36cc_ring(m, i);
-    if (!q36cc_attn_qkv(ch, m, l, i, n)) return 0;
+    if (!q36cc_attn_qkv(ch, m, l, i, n) || !q36cc_cut(ch, QP_ATT_QKV, 1, n)) return 0;
     size_t ko = (size_t)ch->attn_ord[i] * 2 * ch->rows * kvo;
     CcRegion *rg = malloc(sizeof *rg * (size_t)KV);
     int ok = rg && cc_copy(ch->kvd, ko, ch->k, 0, (size_t)n * kvo) &&
@@ -1974,7 +1997,7 @@ static int q36cc_attention_mx(Q36CChain *ch, Model *m, Layer *l, int i, int n, i
         } else ok = ok && q36cc_attn_c(ch->q, v->kc[i], v->vc[i], ch->ctx, ch->q, &a);
     }
     free(rg);
-    return ok && q36cc_attn_out(ch, m, i, n);
+    return ok && q36cc_cut(ch, QP_ATT_CORE, 1, n) && q36cc_attn_out(ch, m, i, n);
 }
 static int q36cc_deltanet_mx(Q36CChain *ch, Model *m, Layer *l, int i, int n, int c0) {
     Cfg *c = &m->c; (void)l;
@@ -3185,6 +3208,16 @@ static void q36cc_paged_new_request(Model *m) {
  * xh gets the final rows back when want_x. 0 = not taken (nothing on the device
  * changed, or the device was lost and the state rebuilt: the CPU runs the step).
  * Otherwise the layers it ran (every one: *rows_only stays 0). */
+static int q36cc_chunk_shrink_on(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("SC_CHUNK_SHRINK"); on = !(e && *e == '0'); }
+    return on;
+}
+static int q36cc_layer_events(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("SC_LAYER_EVENTS"); on = e && *e == '1'; }
+    return on;
+}
 static int q36cc_forward(Model *m, float *xh, int S, int pos_base, FILE *lf, int want_x, int nlogits, float *logit,
                          int *rows_only) {
     *rows_only = 0;
@@ -3240,11 +3273,23 @@ static int q36cc_forward(Model *m, float *xh, int S, int pos_base, FILE *lf, int
     int srows = rows;
     if (srows > ch->rows) { srows = 64; while (srows < rows) srows *= 2; if (srows > CH) srows = CH; if (srows < rows) srows = rows; }
     const int greedy = !logit && !lf && !ch->mx_rows && q36cc_greedy_ok(m, S, nlogits);
-    if (!mirror_ok || !q36cc_scratch(ch, m, srows) || (lf && !cc_reserve(&ch->lfd, (size_t)L * 3 * D * sizeof(float), CC_DOWN)) ||
-        (want_x && !cc_reserve(&ch->xd, (size_t)rows * D * sizeof(float), CC_DOWN)) ||
-        (nlogits > 1 && (!cc_reserve(&ch->fin, (size_t)nlogits * D * sizeof(float), CC_DEV) ||
-                         !cc_reserve(&ch->out, (size_t)nlogits * c->vocab * sizeof(float), CC_DEV) ||
-                         (!greedy && !cc_reserve(&ch->outd, (size_t)nlogits * c->vocab * sizeof(float), CC_DOWN))))) {
+    int room = 0;
+    for (;;) {
+        room = mirror_ok && q36cc_scratch(ch, m, srows) && !(lf && !cc_reserve(&ch->lfd, (size_t)L * 3 * D * sizeof(float), CC_DOWN)) &&
+               !(want_x && !cc_reserve(&ch->xd, (size_t)rows * D * sizeof(float), CC_DOWN)) &&
+               !(nlogits > 1 && (!cc_reserve(&ch->fin, (size_t)nlogits * D * sizeof(float), CC_DEV) ||
+                                 !cc_reserve(&ch->out, (size_t)nlogits * c->vocab * sizeof(float), CC_DEV) ||
+                                 (!greedy && !cc_reserve(&ch->outd, (size_t)nlogits * c->vocab * sizeof(float), CC_DOWN))));
+        /* a prompt's scratch that does not fit beside the conversations' state: the prompt in smaller chunks, not the
+         * per-matrix path (whose host rows the device may hold alone: Qwen3-4B on a 4 GB card, four conversations, a
+         * 770-row prompt: "OOM allocating" and the engine gone). SC_CHUNK_SHRINK=0: not */
+        if (room || !mirror_ok || ch->mx_rows || rows <= 32 || cc_lost() || !q36cc_chunk_shrink_on()) break;
+        rows = (rows + 1) / 2; srows = rows;
+        q36cc_dm_flush_books(ch, m);
+        q36cc_rows_drop(ch);
+        fprintf(stderr, "[chain] qwen36: device memory short for the prompt's chunk; %d rows a chunk\n", rows);
+    }
+    if (!room) {
         q36cc_dm_flush_books(ch, m);
         size_t fr = 0, tot = 0;
         coli_cuda_mem_info(ch->dev, &fr, &tot);
@@ -3349,7 +3394,8 @@ static int q36cc_forward(Model *m, float *xh, int S, int pos_base, FILE *lf, int
                               * and x's norm in one pass (cc_addnorm) */
         for (int i = 0; i < L && ok; i++) {
             Layer *l = &m->L[i];
-            if (S > 1 && g_q36_ctl) q36_prog_report(pb, n, i, L);   /* mine: the prompt's reading progress (PREFILL) */
+            /* (the reading progress is reported after the chunk's cc_finish: here the host only queues the layer, the
+             * device runs it later, and a count taken here ran a whole chunk ahead: "nearly done" with seconds left) */
 #ifdef MINE_CCW
             g_ccw_layer = i; g_ccw_rows = n; g_ccw_t = ccw_now(); g_ccw_held = n <= Q36CC_DM_ROWS && (pend_v != 0 || g_q36cc_hs_state == 1);
 #endif
@@ -3376,7 +3422,10 @@ static int q36cc_forward(Model *m, float *xh, int S, int pos_base, FILE *lf, int
                 df->on = 0; df = NULL;
             }
             if (!normed) ok = ok && q36cc_norm(ch->x, 0, ch->prm, ch->o_in[i], ch->nrm, 0, n, D, in_eps);
-            if (i == 0 && n >= 64 && q36cc_prof_on()) { g_qp_t = tm_now(); g_qp_rows += n; }
+            if (i == 0 && q36cc_prof_rows(n) && q36cc_prof_on()) {
+                if (g_qp_rows >= 128 && getenv("Q36CC_PROF_ROWS")) q36cc_prof_report(stderr);   /* a server prints as it goes */
+                g_qp_t = tm_now(); g_qp_rows += n;
+            }
             ok = q36cc_cut(ch, QP_REST, ok, n);
             if (ch->mx_rows) ok = ok && (c->is_attn[i] ? q36cc_attention_mx(ch, m, l, i, n, c0) :
                                          c->lfm3 ? q36cc_shortconv_mx(ch, m, i, n, c0) : q36cc_deltanet_mx(ch, m, l, i, n, c0));
@@ -3455,7 +3504,10 @@ static int q36cc_forward(Model *m, float *xh, int S, int pos_base, FILE *lf, int
                 pend_fuse = ok && i + 1 < L && !lf && !c->muse && l->sh_I > 0 && !l->sh_gate;
                 /* LFM3: the MLP's output normalised (post_ffn_norm) before the combine adds it */
                 if (ok && c->lfm3 && !pend_fuse) ok = q36cc_norm(ch->ds, 0, ch->prm, ch->o_pff[i], ch->ds, 0, n, D, c->eps);
-                if (ok && i + 1 < L) ok = cc_submit(0) && q36cc_frame_begin(ch);
+                /* a decode step's layers in one submission: the frame event at each layer ended the driver's batch
+                 * on Windows (WDDM), a 55 us hole in the GPU's work at every layer (GTX 1650, Qwen3-4B: 36 a token,
+                 * 2 ms of 21.6). Nothing waits on these events while the step runs; SC_LAYER_EVENTS=1 puts them back */
+                if (ok && i + 1 < L) ok = (n == 1 && !q36cc_layer_events() ? 1 : cc_submit(0)) && q36cc_frame_begin(ch);
             }
             pending = 1;
         }
@@ -3502,6 +3554,7 @@ static int q36cc_forward(Model *m, float *xh, int S, int pos_base, FILE *lf, int
         }
         ok = ok && cc_finish();
         ch->wait_ms += tm_now() - t0; hw += tm_now() - t0;
+        if (ok && S > 1 && g_q36_ctl) q36_prog_report(pb, n, L, L);   /* mine: the prompt's reading progress (PREFILL): rows the device finished */
         if (dm && n <= Q36CC_DM_ROWS) ok = ok && q36cc_hs_join(0);
         if (!ok) goto lost;
         if (dm && cc_host_wait_gave_up(ch->dm_hfl, "qwen36")) goto lost;

@@ -1435,6 +1435,7 @@ int qt_lmhead_init_fmt(const void *w, const QtRows *rows, const float *sc, int f
         return 0;
     }
     G_lmh.dev=dev; G_lmh.on=1; G_lmh.fmt=fmt;
+    if(coli_cuda_tensor_head_only(G_lmh.t)) fprintf(stderr,"[lmh] lm_head regrouped for the decode GEMV\n");
     fprintf(stderr,"[lmh] lm_head [%d x %d] %s resident on CUDA dev %d (%.2f GB)\n",
             O,I,fmt>=100?"the GGUF's blocks":"int8",dev,coli_cuda_tensor_bytes(G_lmh.t)/1073741824.0);
     return 1;
@@ -1490,6 +1491,7 @@ int qt_dense_init_fmt(const void *w, const QtRows *rows, const float *sc, int fm
         return -1;
     }
     G_dense[h].dev = device; G_dense[h].on = 1; G_dense[h].fmt = fmt; G_dense[h].bytes = coli_cuda_tensor_bytes(G_dense[h].t);
+    if(fmt == 114) (void)coli_cuda_tensor_head_only(G_dense[h].t);   /* a Q6_K matrix in planes: only ever multiplied */
     G_dense_n++;
     return h;
 }

@@ -1837,12 +1837,26 @@ static void bd_gemv_i8_go(dim3 g, size_t sm, size_t smem_max, cudaStream_t st, f
     }
 }
 #include "sc_gemv_q4k.cuh"
+#include "sc_mmq_q4k.cuh"
+#include "sc_mmq_moe.cuh"
 template <int T>
 static int bd_gemv_i8_launch(float *y, const float *x, const bd_u32 *W, const bd_u32 *tab, int I, int O, int rowWords, int S,
                              size_t smem_max, cudaStream_t st, const bd_u32 *Wu = nullptr) {
     /* a decode step's Q4_K row, alone or a SwiGLU's gate and up: sc_gemv_q4k.cuh (GTX 1650: the GLU 88% of the
      * bandwidth, 9728 x 2560 83%, against 62-68% here) */
-    if constexpr (T == 12) if (S == 1 && sc_gemv_q4k_launch(y, x, W, Wu, (size_t)rowWords * 4, I, O, st)) return 1;
+    /* a prompt chunk's rows: the tiled multiply (sc_mmq_q4k.cuh), each matrix read once every 64 rows */
+    if constexpr (T == 12) if (S >= sc_mmq_min_rows() && sc_mmq_q4k_launch(y, x, W, Wu, (size_t)rowWords * 4, I, O, S, st)) return 1;
+    if constexpr (T == 12) if (S <= 8 && sc_gemv_q4k_launch(y, x, W, Wu, (size_t)rowWords * 4, I, O, st, S)) return 1;
+    /* the other K-quants and IQ types of a prompt chunk: sc_mmq_moe.cuh's tiles as one "expert" of S rows (the
+     * trunk's Q5_K / Q6_K on Qwen3.6, Q3_K on Coder; the GEMV below reads the matrix every 4 rows) */
+    if constexpr (sc_moe_has(T) && T != 12)
+        if (!Wu && S >= sc_mmq_min_rows() && I % 256 == 0 && !((uintptr_t)W & 3)) {
+            const int8_t *xq; const float *xd;
+            ScMoeArgs a; a.w[0] = reinterpret_cast<const uint8_t *>(W); a.r[0] = 0; a.r[1] = S;
+            if (sc_xq_rows(x, I, S, st, &xq, &xd) &&
+                sc_moe_launch(T, a, 1, rowWords * 4, xq, xd, nullptr, y, I, O, reinterpret_cast<const uint32_t *>(tab), st)) return 1;
+            (void)cudaGetLastError();
+        }
     int nr = S < BD_GEMV_NR ? S : BD_GEMV_NR;
     while (nr > 1 && bd_gemv_i8_smem(T, I, nr) > smem_max) nr--;
     size_t sm = bd_gemv_i8_smem(T, I, nr);

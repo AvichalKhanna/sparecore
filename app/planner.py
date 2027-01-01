@@ -26,9 +26,14 @@ RESERVE_GB = float(os.environ.get("SPARECORE_RESERVE_GB") or 1.0)   # left free 
 RESERVE_SHARE = 0.08      # of all RAM, on bigger PCs
 METAL_ROOM_GB = 0.25      # a Mac reading the whole model in place: left free beyond the model and the engine
 TIGHT_GB = 0.45           # below this Windows starts paging the cache out (measured)
+WDDM_KEPT_GIB = 0.8       # Windows: of a card's VRAM, what CUDA does not get (GTX 1650 4 GB: 3.3 GB to CUDA)
+KV_SCRATCH_GIB = 0.15     # beside the weights and the KV cache: the chain's buffers at 256-row prompt chunks
 VRAM_KEPT_GIB = 1.5       # of the free VRAM: the conversation, staging buffers and the display
 COMMIT_SPARE_GB = 0.9     # beyond the cache and the GPU's part: the conversation, the CUDA context, and some room
 VRAM_WHOLE_KEPT_GIB = 0.6 # a model with no experts that fits whole: the KV cache, the chain's buffers and the display
+DEFAULT_CTX = 8192        # the engine's context where none is given (Q36_MAXT)
+MULTI_CHATS = 4           # conversations at once where the whole model is on the card (the engine runs as many as its
+                          # memory holds, the others wait; a model split across memory takes one)
 VRAM_LEAST_GIB = 0.8      # below this the GPU is not worth starting
 MIN_COMPUTE = 7.5         # GTX 16 series; the shipped GPU code has nothing older
 VULKAN_KEPT_GIB = 1.3     # of a Vulkan card's free memory: the engine keeps 1 GiB back itself, and the conversation
@@ -59,7 +64,12 @@ def facts_of(reader):
             embed = size
         elif layers > 0 and name.startswith(f"blk.{layers}."):
             head += size   # a drafting head, which stays unused
+    heads, kv_heads = number("attention.head_count"), number("attention.head_count_kv")
+    key = number("attention.key_length") or (number("embedding_length") // heads if heads else 0)
+    value = number("attention.value_length") or key
+    kv_token = layers * (kv_heads or heads) * (key + value) * 2   # bytes a position of a float16 KV cache, every layer
     return {"arch": arch, "name": meta.get("general.name") or "", "layers": layers, "experts": number("expert_count"),
+            "kv_token_bytes": kv_token,
             "topk": number("expert_used_count"), "expert_bytes": experts, "embed_bytes": embed,
             "dense_bytes": total - experts - embed - head}
 
@@ -89,7 +99,7 @@ def _vulkan(facts, cards, igpu, env, warnings):
     return vram, False
 
 
-def make_plan(facts, snap, use_gpu=True, backends=("cuda",), igpu=False):
+def make_plan(facts, snap, use_gpu=True, backends=("cuda",), igpu=False, ctx=None):
     """The settings for this model on this PC; never raises for a PC that is too small, it says so.
     backends: what the engine was built with ("cuda", "vulkan", "metal"); igpu: use a GPU inside the processor too."""
     problems, warnings, env, short = [], [], {}, False   # short: closing other programs would help
@@ -146,6 +156,46 @@ def make_plan(facts, snap, use_gpu=True, backends=("cuda",), igpu=False):
     if shared:
         vram = 0.0   # counted as RAM below
     on_gpu = bool(vram) and dense <= vram * GIB / GB
+    # several conversations at once share each read of the weights: where the whole model is on the card (measured
+    # 31 December 2026, Qwen3-4B Q4_K_M on a GTX 1650: 52 tok/s for one, 63 in all for two). The engine keeps each one's
+    # KV cache on the card while there is room and holds a prompt's chunks to 256 rows so a long one fits beside them
+    # (the same prompt time: 6.83 s against 6.87 for 1000 tokens). A model split across memory takes one: there the
+    # others' state went through the host and the engine ran out of memory. "multi" in the plan: the server's slots.
+    whole_on_card = bool(vram) and not moe and not shared and "COLI_VULKAN" not in env and dense + embed <= vram * GIB / GB
+    multi = MULTI_CHATS if whole_on_card else 1
+    # each conversation's KV cache is also held in RAM at the full context (the engine allocates them at start and
+    # stops if it cannot: 4 x 1.12 GiB at 8192 positions on a laptop with 2.4 GB free). As many as RAM holds
+    per_chat = facts.get("kv_token_bytes", 0) * (ctx or DEFAULT_CTX) / GB
+    if multi > 1 and per_chat > 0:
+        room = free - ENGINE_GB - max(RESERVE_GB, RESERVE_SHARE * total)
+        multi = max(1, min(multi, int(room / per_chat)))
+    env["COLI_KV_SLOTS"] = str(multi)
+    if multi > 1:
+        env.update(COLI_CUDA_CHAIN_ROWS="256", SC_CONV_SPARE_MB="160")
+    # one conversation whose float16 KV cache at the context does not fit beside the weights: the cache as int8 on the
+    # card (the paged KV, every position read: MINE_QUEST_TOK = the context, so no position is skipped), prompts in
+    # 256-row chunks and no prompt store. Measured 1 January 2027, Qwen3-4B Q4_K_M on a 4 GB GTX 1650 under Windows:
+    # CUDA sees 3.3 of the 4 GB (WDDM keeps the rest), 1.06 GB free after the weights; the harness's 4218-token
+    # prompt at 8192 positions (1.13 GB of float16 cache) stopped the engine every time, with int8 (0.56 GB) it ran.
+    kv_paged = False
+    if whole_on_card and multi == 1 and used and facts.get("kv_token_bytes"):
+        positions = ctx or DEFAULT_CTX
+        kv16 = facts["kv_token_bytes"] * positions / GIB
+        room = (used or {}).get("free", 0) / GIB - (WDDM_KEPT_GIB if os.name == "nt" else 0) - (dense + embed) * GB / GIB - KV_SCRATCH_GIB
+        if kv16 > room:
+            kv_paged = True
+            env.update(SPARECORE_KV_PAGED="1", MINE_QUEST_TOK=str(positions), COLI_CUDA_CHAIN_ROWS="256")
+            # the prompt store (a new conversation, a helper, reuses the system prompt's rows) with a budget RAM
+            # holds: half of what is left after the engine and the reserve, at most 768 MiB (the harness's 4K-token
+            # system prompt takes 589); under 256 MiB it stays off
+            store_mb = int((free - ENGINE_GB - max(RESERVE_GB, RESERVE_SHARE * total)) * GB / 2 ** 20 / 2)
+            store_mb = min(768, store_mb)
+            env["COLI_PREFIX_STORE_MB"] = str(store_mb) if store_mb >= 256 else "0"
+            if store_mb < 256:
+                env["COLI_PREFIX_STORE"] = "0"
+            if kv16 / 2 > room:
+                warnings.append(f"the context of {positions} positions barely fits the GPU beside the model; "
+                                f"a smaller --ctx is safer")
     if vram and not on_gpu:
         warnings.append("the model's dense part does not fit the GPU, so part of it runs on the processor")
 
@@ -198,5 +248,5 @@ def make_plan(facts, snap, use_gpu=True, backends=("cuda",), igpu=False):
                "model_gb": dense + embed + experts, "dense_gb": dense, "experts_gb": experts,
                "dense_on_gpu": on_gpu or metal, "experts_on_card_gb": min(on_card, experts),
                "experts_from_ssd_gb": max(0.0, experts - cache - on_card), "resident": resident}
-    return Plan(ok=not problems, problems=problems, warnings=warnings, env=env, cache_gb=round(cache, 2),
+    return Plan(ok=not problems, problems=problems, warnings=warnings, env=env, cache_gb=round(cache, 2), multi=multi,
                 slots=slots, gpu=gpu, need_ram_gb=round(need, 2), vram_gb=vram, short=short, machine=machine)

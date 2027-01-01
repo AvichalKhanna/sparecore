@@ -109,6 +109,11 @@ typedef int            (*fn_host_register)(void *p, size_t bytes);
 typedef void           (*fn_host_unregister)(void *p);
 typedef int            (*fn_pfgx_upload)(ColiCudaTensor **tensor, void *dev, size_t cap, const void *weights, int fmt, int I, int O, int device);
 typedef int            (*fn_pfgx_slot)(int device, int slot);
+typedef int            (*fn_pfgm_has)(int fmt);
+typedef int            (*fn_pfgm_xq)(int device, const float *x_dev, int S, int D, int8_t *xq_dev, float *xd_dev);
+typedef int            (*fn_pfgm_group)(int device, int n, const void *const *w, size_t off_d, int fmt_gu, int fmt_d, int D, int I,
+                                        const int *r, const int *xrow, const int8_t *xq, const float *xd, float *gu, int8_t *hq, float *hd, float *y);
+typedef int            (*fn_pfgm_combine)(int device, const float *y, const int *pos, const float *wt, int K, int D, int S, int p0, int p1, float *out, int first);
 typedef int            (*fn_planar_rows)(int device, int D, int I);
 typedef int            (*fn_host_register_mapped)(void *p, size_t bytes);   /* mine: MINE_ZGPU */
 typedef int            (*fn_tensor_host_view)(ColiCudaTensor **t, const void *host, int fmt, int I, int O, int device);
@@ -142,6 +147,7 @@ typedef int (*fn_expert_mxfp4)(float *y, const float *x,
 typedef void           (*fn_tensor_free)(ColiCudaTensor *tensor);
 typedef size_t         (*fn_tensor_bytes)(const ColiCudaTensor *tensor);
 typedef size_t         (*fn_tensor_vram)(const ColiCudaTensor *tensor);
+typedef int            (*fn_tensor_head_only)(ColiCudaTensor *tensor);
 typedef size_t         (*fn_alloc_footprint)(size_t bytes);
 typedef int            (*fn_tensor_device)(const ColiCudaTensor *tensor);
 
@@ -221,7 +227,8 @@ static struct {
     fn_crude_init crude_init; fn_crude_upload crude_upload; fn_crude_issue crude_issue; fn_crude_take crude_take; fn_crude_put crude_put;   /* optional (mine): MINE_CRUDE */
     fn_block_elems block_elems;   /* optional: a GGUF's block formats on the device */
     fn_tensor_upload_at tensor_upload_at;   /* optional: a block-format tensor in an arena's slot */
-    fn_pfgx_upload pfgx_upload; fn_pfgx_slot pfgx_mark, pfgx_gate, pfgx_release, pfgx_sent;   /* optional (mine): MINE_PFG overlap */
+    fn_pfgx_upload pfgx_upload; fn_pfgx_slot pfgx_mark, pfgx_gate, pfgx_release, pfgx_sent, pfgx_done, pfgx_reuse;   /* optional (mine): MINE_PFG overlap */
+    fn_pfgm_has pfgm_has; fn_pfgm_xq pfgm_xq; fn_pfgm_group pfgm_group; fn_pfgm_combine pfgm_combine;   /* optional (mine): MINE_PFG grouped */
     fn_chain_ops chain_ops;                 /* optional: the dense chain (cuda_chain.h); NULL = none */
     fn_tier_ops tier_ops;                   /* optional: the routed-expert tier (cu_tier_ops.h); NULL = none */
     fn_ink_ops ink_ops;                     /* optional: inkling's bf16 matrices (backend_cuda_ink.h); NULL = none */
@@ -237,6 +244,7 @@ static struct {
     fn_tensor_free     tensor_free;
     fn_tensor_bytes    tensor_bytes;
     fn_tensor_vram     tensor_vram;
+    fn_tensor_head_only tensor_head_only;
     fn_alloc_footprint alloc_footprint;
     fn_tensor_device   tensor_device;
 
@@ -1506,6 +1514,12 @@ static int coli_cuda_load(void){
     RESOLVE_OPT(pfgx_gate, fn_pfgx_slot)
     RESOLVE_OPT(pfgx_release, fn_pfgx_slot)
     RESOLVE_OPT(pfgx_sent, fn_pfgx_slot)
+    RESOLVE_OPT(pfgx_done, fn_pfgx_slot)
+    RESOLVE_OPT(pfgx_reuse, fn_pfgx_slot)
+    RESOLVE_OPT(pfgm_has, fn_pfgm_has)
+    RESOLVE_OPT(pfgm_xq, fn_pfgm_xq)
+    RESOLVE_OPT(pfgm_group, fn_pfgm_group)
+    RESOLVE_OPT(pfgm_combine, fn_pfgm_combine)
     RESOLVE_OPT(chain_ops, fn_chain_ops)
     RESOLVE_OPT(tier_ops, fn_tier_ops)
     RESOLVE_OPT(ink_ops, fn_ink_ops)
@@ -1530,6 +1544,7 @@ static int coli_cuda_load(void){
      * RESOLVE here instead would unload the whole CUDA backend over one
      * missing symbol - a far worse failure than the over-commit it fixes. */
     RESOLVE_OPT(tensor_vram,     fn_tensor_vram)
+    RESOLVE_OPT(tensor_head_only, fn_tensor_head_only)
     RESOLVE_OPT(alloc_footprint, fn_alloc_footprint)
     RESOLVE(tensor_device,  fn_tensor_device)
 
@@ -1777,6 +1792,19 @@ int coli_cuda_pfgx_mark(int device, int slot){ return g_cuda.available && g_cuda
 int coli_cuda_pfgx_gate(int device, int slot){ return g_cuda.available && g_cuda.pfgx_gate ? g_cuda.pfgx_gate(device, slot) : 0; }
 int coli_cuda_pfgx_release(int device, int slot){ return g_cuda.available && g_cuda.pfgx_release ? g_cuda.pfgx_release(device, slot) : 0; }
 int coli_cuda_pfgx_sent(int device, int slot){ return g_cuda.available && g_cuda.pfgx_sent ? g_cuda.pfgx_sent(device, slot) : 0; }
+int coli_cuda_pfgx_done(int device, int slot){ return g_cuda.available && g_cuda.pfgx_done ? g_cuda.pfgx_done(device, slot) : 0; }
+int coli_cuda_pfgx_reuse(int device, int slot){ return g_cuda.available && g_cuda.pfgx_reuse ? g_cuda.pfgx_reuse(device, slot) : 0; }
+int coli_cuda_pfgm_has(int fmt){ return g_cuda.available && g_cuda.pfgm_has ? g_cuda.pfgm_has(fmt) : 0; }
+int coli_cuda_pfgm_xq(int device, const float *x_dev, int S, int D, int8_t *xq_dev, float *xd_dev){
+    return g_cuda.available && g_cuda.pfgm_xq ? g_cuda.pfgm_xq(device, x_dev, S, D, xq_dev, xd_dev) : 0;
+}
+int coli_cuda_pfgm_group(int device, int n, const void *const *w, size_t off_d, int fmt_gu, int fmt_d, int D, int I,
+                         const int *r, const int *xrow, const int8_t *xq, const float *xd, float *gu, int8_t *hq, float *hd, float *y){
+    return g_cuda.available && g_cuda.pfgm_group ? g_cuda.pfgm_group(device, n, w, off_d, fmt_gu, fmt_d, D, I, r, xrow, xq, xd, gu, hq, hd, y) : 0;
+}
+int coli_cuda_pfgm_combine(int device, const float *y, const int *pos, const float *wt, int K, int D, int S, int p0, int p1, float *out, int first){
+    return g_cuda.available && g_cuda.pfgm_combine ? g_cuda.pfgm_combine(device, y, pos, wt, K, D, S, p0, p1, out, first) : 0;
+}
 int coli_cuda_tensor_upload_at(ColiCudaTensor **tensor, void *dev, size_t cap, const void *weights, int fmt, int I, int O, int device){
     return g_cuda.available && g_cuda.tensor_upload_at ? g_cuda.tensor_upload_at(tensor, dev, cap, weights, fmt, I, O, device) : 0;
 }
@@ -1867,6 +1895,10 @@ int coli_cuda_expert_mxfp4(float *y, const float *x,
 
 void coli_cuda_tensor_free(ColiCudaTensor *tensor){
     if(g_cuda.available && g_cuda.tensor_free) g_cuda.tensor_free(tensor);
+}
+
+int coli_cuda_tensor_head_only(ColiCudaTensor *tensor){
+    return g_cuda.available && g_cuda.tensor_head_only ? g_cuda.tensor_head_only(tensor) : 0;
 }
 
 size_t coli_cuda_tensor_bytes(const ColiCudaTensor *tensor){

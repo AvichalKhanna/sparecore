@@ -579,13 +579,24 @@ def permissions(ui, runtime, allowed):
         return
     asks = sorted(runtime.ask)
     while True:
-        opts = [f"{look.TOOL_NAMES.get(n, n):16} " + (ui.c(look.GREEN, "allowed for this chat") if n in allowed else ui.c(look.GREY, "asks first"))
-                for n in asks]
+        if hasattr(ui, "panel_clear"):
+            ui.panel_clear()   # in a dialog: the menu drawn fresh after each switch
+        every = all(n in allowed for n in asks)   # the first row switches every tool at once
+        top = f"{'All tools':16} " + (ui.c(look.GREEN, "allowed for this chat") + ui.c(look.GREY, "  (Enter: ask first again)") if every
+                                      else ui.c(look.YELLOW, "allow every tool for this chat, without asking"))
+        opts = [top] + [f"{look.TOOL_NAMES.get(n, n):16} " + (ui.c(look.GREEN, "allowed for this chat") if n in allowed else ui.c(look.GREY, "asks first"))
+                        for n in asks]
         ui.write("\n  " + ui.c(look.BOLD, "Permissions") + ui.c(look.GREY, "  (Enter switches one; the rest of the tools only read, and run at once)") + "\n")
         k = look.choose(ui, opts + ["Done"], esc=len(opts))
         if k >= len(opts):
             return
-        n = asks[k]
+        if k == 0:
+            if every:
+                allowed.difference_update(set(asks) | look.WEB_GROUP)
+            else:
+                allowed.update(set(asks) | look.WEB_GROUP)
+            continue
+        n = asks[k - 1]
         group = look.WEB_GROUP if n in look.WEB_GROUP else {n}   # the web tools go together
         if n in allowed:
             allowed.difference_update(group)

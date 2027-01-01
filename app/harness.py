@@ -14,13 +14,13 @@ import time
 import urllib.request
 
 import agent_tools
+import subagents
 import ui as look
 
 HELP = [("/stash", "your saved sessions: pick one to continue"),
         ("/squeeze", "squeeze the conversation into a summary, to free context"),
         ("/undo", "undo the model's file changes (and the conversation) back to a message"),
-        ("/models", "models on this PC and to download (/models get NAME downloads while you chat)"),
-        ("/model", "switch to another model; the conversation carries over"),
+        ("/models", "pick a model: switch to one on this PC or download one (the conversation carries over)"),
         ("/permissions", "see and change which tools run without asking"),
         ("/export", "save the conversation as Markdown (/export PATH)"),
         ("/copy", "copy the last reply"),
@@ -247,6 +247,63 @@ def shorten_used_results(talk, keep=1500):   # not used: edits to earlier messag
             m["short"] = True
 
 
+TRIM_KEEP = 400   # characters a trimmed tool result keeps
+
+
+def trim_old_results(talk, ui, state):
+    """The context kept short between turns: once the conversation (the system prompt aside) passes about a third of
+    the context, the tool results and written files of every exchange but the last are cut to their start in
+    one go, before the new request. Changing earlier messages makes the engine read the conversation again from
+    the first change (the system prompt stays cached), so it happens only when it saves at least 1,500 tokens, and
+    rarely: after a trim the conversation is small again. The full results stay in /more. Returns the tokens saved.
+    SPARECORE_TRIM=0 turns it off."""
+    if os.environ.get("SPARECORE_TRIM") == "0" or not talk:
+        return 0
+    ctx = state.ctx or 16384
+    head = 1 if talk[0].get("role") == "system" else 0
+    total = sum(_size(m) for m in talk[head:])
+    if total < max(3000, ctx * 0.33):
+        return 0
+    users = [k for k, m in enumerate(talk) if m.get("role") == "user" and k >= head]
+    if len(users) < 2:
+        return 0
+    upto = users[-1]   # the last exchange stays whole
+    plan = []
+    for k in range(head, upto):
+        m = talk[k]
+        c = m.get("content")
+        if m.get("role") == "tool" and isinstance(c, str) and len(c) > TRIM_KEEP + 300 and not m.get("short"):
+            plan.append(k)
+        elif m.get("tool_calls"):
+            plan.append(k)
+    saved_est = 0
+    for k in plan:
+        m = talk[k]
+        if m.get("role") == "tool":
+            saved_est += (len(m["content"]) - TRIM_KEEP) // 3
+        else:
+            for call in m["tool_calls"]:
+                a = call.get("function", {}).get("arguments") or ""
+                saved_est += max(0, len(a) - 300) // 3
+    if saved_est < 1500:
+        return 0
+    before = total
+    for k in plan:
+        m = talk[k]
+        if m.get("role") == "tool":
+            c = m["content"]
+            m["content"] = c[:TRIM_KEEP] + f"\n\n(trimmed after use: {len(c) - TRIM_KEEP:,} more characters. Call the tool again if you need them.)"
+            m["short"] = True
+        else:
+            for call in m["tool_calls"]:
+                slim_call(call)
+    after = sum(_size(m) for m in talk[head:])
+    state.measured_at = 0
+    if before - after > 0:
+        ui.note(f"(old tool results trimmed: about {before / 1000:.1f}k \u2192 {after / 1000:.1f}k tokens; /more shows them in full)", look.GREY)
+    return before - after
+
+
 def reply(port, model, talk, ui, state, tools=None, calls=None):
     """Streams one reply. Returns the answer, or what there was of it when the user stopped it. With tools, the calls the
     model makes are put in `calls` ([{id, type, function: {name, arguments}}])."""
@@ -261,8 +318,9 @@ def reply(port, model, talk, ui, state, tools=None, calls=None):
     think_from = think_said = None
     thinking = []   # the thinking text: a call written there by mistake is taken from it
     md = look.Markdown(ui)
-    pace = look.Pacer(md.feed) if ui.live and os.environ.get("SPARECORE_SMOOTH") != "0" else None
-    put = pace.put if pace else md.feed
+    quiet = getattr(state, "quiet", None)   # a helper (subagents.py): its text and calls are not drawn, its status is
+    pace = look.Pacer(md.feed) if ui.live and not quiet and os.environ.get("SPARECORE_SMOOTH") != "0" else None
+    put = (lambda _text: None) if quiet else pace.put if pace else md.feed
     stream = None
     pieces = {}   # the calls as they stream: index -> {id, name, arguments}
     live = {}     # index -> ui.ToolStream
@@ -277,7 +335,7 @@ def reply(port, model, talk, ui, state, tools=None, calls=None):
     elif mid and time.monotonic() - mid < 120:
         ui.spin("Waiting for the engine to finish reading the stopped request (it cannot stop part way)")
     else:
-        ui.spin(look.verb())
+        ui.spin(quiet or look.verb())
     try:
         stream = Stream(port, body)
         ed = getattr(ui, "editor", None)
@@ -363,7 +421,7 @@ def reply(port, model, talk, ui, state, tools=None, calls=None):
                     fn = tc.get("function") or {}
                     c["name"] += fn.get("name") or ""
                     c["arguments"] += fn.get("arguments") or ""
-                    if tools:
+                    if tools and not quiet:
                         if pace:
                             pace.flush()   # the reply's text drawn before the call
                         k = tc.get("index", 0)
@@ -377,7 +435,7 @@ def reply(port, model, talk, ui, state, tools=None, calls=None):
                     if getattr(ui, "meter", None):
                         ui.meter.token()
                 pv = delta.get("x_tool_preview")
-                if tools and isinstance(pv, dict) and pv.get("index") in pieces:
+                if tools and not quiet and isinstance(pv, dict) and pv.get("index") in pieces:
                     # a list (slides, rows) as the model writes it: drawn now, its parsed form comes whole later
                     k = pv["index"]
                     view = shown.setdefault(k, LiveArgs())
@@ -416,7 +474,8 @@ def reply(port, model, talk, ui, state, tools=None, calls=None):
                         ui.stop_spin()
                         if show_thinking:
                             ui.write("\n")
-                        ui.thought(last - think_from)
+                        if not quiet:
+                            ui.thought(last - think_from)
                     ui.stop_spin()
                     answer += text
                     if not hidden:
@@ -450,7 +509,7 @@ def reply(port, model, talk, ui, state, tools=None, calls=None):
     md.end()
     for k, ts in live.items():
         ts.finish()
-    if think_from is not None and think_said is None:
+    if think_from is not None and think_said is None and not quiet:
         ui.thought((last or time.monotonic()) - think_from)
     if hidden:
         answer = answer[:shown_len]   # the history keeps the prose; the markup is not the model's answer
@@ -481,7 +540,7 @@ def reply(port, model, talk, ui, state, tools=None, calls=None):
         state.speed = (count - 1) / (last - first)
     if getattr(ui, "meter", None):
         ui.meter.reply_done(state.speed if count > 1 else None)
-    if answer.strip():
+    if answer.strip() and not quiet:
         ui.write("\n")
     return answer
 
@@ -835,10 +894,40 @@ def salvage(name, raw):
         (path, len(lines), lines[-1])
 
 
+ASKS_FOR_FILE = re.compile(r"\b(artifact|document|doc|report|deck|slides?|presentation|pptx|docx|pdf|web ?page|"
+                           r"html|handout|cheat ?sheet|one-pager)\b", re.I)
+
+
+CANT_DO = re.compile(r"\b(I\s+(can'?t|cannot|can\s+not|am\s+unable\s+to|'m\s+unable\s+to|don'?t\s+have\s+the\s+ability\s+to)"
+                     r"\s+(directly\s+)?(run|execute|launch|open|start|install|play|access|browse|create\s+files?))", re.I)
+
+
+def missed_artifact(text, turn_msgs):
+    """The nudge for a reply that skipped its tools: the user asked for a document (an artifact, a report, slides...)
+    and the reply wrote it into the chat with no create_artifact or write_file call; or the reply says it cannot run,
+    open or install something, with no tool called at all. Else None."""
+    called = {(c.get("function") or {}).get("name") for m in turn_msgs if m.get("role") == "assistant"
+              for c in (m.get("tool_calls") or [])}
+    reply0 = next((m.get("content") or "" for m in reversed(turn_msgs) if m.get("role") == "assistant"), "")
+    if not called and CANT_DO.search(reply0):
+        return ("You do have tools on this computer: write_file, shell and exec (background: true for games and apps). "
+                "Do what I asked now with them, then say in one line what you did.")
+    if not ASKS_FOR_FILE.search(text or ""):
+        return None
+    if called & {"create_artifact", "write_file", "edit_document", "convert_document"}:
+        return None
+    reply = next((m.get("content") or "" for m in reversed(turn_msgs) if m.get("role") == "assistant"), "")
+    if len(reply) < 700:
+        return None
+    return ("You wrote that into the chat. Save it now with the create_artifact tool (the content you wrote, "
+            "as the format I asked for; a document if I named none), then say in one line where it is.")
+
+
 def turn(port, model, talk, ui, state, runtime, allowed):
     """One user message's turn: replies and the tool calls they make, until the model answers without a call. The
     messages it added to talk stay (a turn that fails part way keeps what was done)."""
     nudged, relang, used_tools = 0, False, False
+    tool_call, tool_result = ui.tool_call, ui.tool_result   # a helper's ui draws them as one line (subagents.HelperUi)
     for _ in range(MAX_STEPS):
         calls = []
         for attempt in range(3):   # a context the server will not take: compacted here, then sent again
@@ -902,18 +991,18 @@ def turn(port, model, talk, ui, state, runtime, allowed):
             name, arguments = call["function"]["name"], call["function"]["arguments"]
             if call["id"] in broken:
                 if call["id"] not in state.shown:
-                    ui.tool_call(name, "")
+                    tool_call(name, "")
                 held = hold_slides(state, name, call.get("raw", ""))
                 if held:   # a deck that broke part way: its whole slides are kept, the model sends the rest
                     path, n, titles = held
-                    ui.tool_result(False, f"the call broke after slide {n}; slides 1-{n} are kept and the model continues from slide {n + 1}")
+                    tool_result(False, f"the call broke after slide {n}; slides 1-{n} are kept and the model continues from slide {n + 1}")
                     talk.append({"role": "tool", "tool_call_id": call["id"], "name": name, "content":
                         f"Error: your call broke after slide {n} (the rest was not valid JSON), so it was not run yet. "
                         f"Slides 1-{n} were received and are KEPT: {titles}. Do not send them again. Call {name} "
                         f"again with the same path ({path}) and format, and in slides ONLY the slides from {n + 1} "
                         f"to the end: they are joined to the kept ones into one deck."})
                     continue
-                ui.tool_result(False, "the call came out garbled, so it was not run; the model is writing it again")
+                tool_result(False, "the call came out garbled, so it was not run; the model is writing it again")
                 talk.append({"role": "tool", "tool_call_id": call["id"], "name": name,
                              "content": "Error: your call was cut off or malformed (its arguments were not valid JSON), "
                                         "so it was NOT run. Write the complete call again."})
@@ -926,14 +1015,14 @@ def turn(port, model, talk, ui, state, runtime, allowed):
             arg = agent_tools.main_arg(name, arguments)
             streamed = call["id"] in state.shown
             if not streamed:
-                ui.tool_call(name, arg)
+                tool_call(name, arg)
             if name in ("write_file", "create_artifact", "edit_file", "edit_document"):
                 try:
                     body = json.dumps(json.loads(arguments), ensure_ascii=False)
                 except ValueError:
                     body = ""
                 if wrong_language(talk, body):
-                    ui.tool_result(False, "written in another language than yours, so not saved; the model writes it again in English")
+                    tool_result(False, "written in another language than yours, so not saved; the model writes it again in English")
                     talk.append({"role": "tool", "tool_call_id": call["id"], "name": name,
                                  "content": "Error: NOT saved. This is written in Chinese, but the user writes in English. "
                                             "Write it again, all of it in English."})
@@ -950,7 +1039,19 @@ def turn(port, model, talk, ui, state, runtime, allowed):
                 choice = "y"
             if choice == "n":
                 ok, result = False, "The user did not allow this call. Ask them, or do it another way."
-                ui.tool_result(False, "Not allowed")
+                tool_result(False, "Not allowed")
+            elif name == subagents.NAME:   # helpers: each a turn of its own in a fresh context (subagents.py)
+                def helper_state(parent):
+                    sub = State(parent.ctx)
+                    sub.log, sub.rewind = parent.log, getattr(parent, "rewind", None)
+                    return sub
+                try:
+                    ok, result = subagents.run(arguments, turn, port, model, ui, state, runtime, allowed,
+                                               agent_tools.SYSTEM, helper_state, look)
+                except KeyboardInterrupt:
+                    ok, result = False, "The user stopped the helpers."
+                state.results.append((name, arg, result))
+                tool_result(ok, result, name=name, arg=arg, idx=len(state.results))
             else:
                 if name in WEB_TOOLS:
                     state.web[WEB_TOOLS[name]] = state.web.get(WEB_TOOLS[name], 0) + 1
@@ -978,7 +1079,7 @@ def turn(port, model, talk, ui, state, runtime, allowed):
                 finally:
                     ui.stop_spin()
                 state.results.append((name, arg, result))
-                ui.tool_result(ok, result, name=name, arg=arg, idx=len(state.results))
+                tool_result(ok, result, name=name, arg=arg, idx=len(state.results))
             if ok and call["id"] in partial:
                 path, n, last = partial[call["id"]]
                 result += (f"\n\nNOTE: your reply was cut off while writing this file, so only lines 1-{n} were saved. "
@@ -1064,8 +1165,7 @@ def warm_up(port, model, first, tools, ui):
     threading.Thread(target=run, daemon=True).start()
 
 
-TIPS = [("/models", "see your models, and download more while you keep chatting"),
-        ("/model", "switch model (the conversation carries over)"),
+TIPS = [("/models", "switch model or download one (/models get NAME downloads while you keep chatting)"),
         ("/help", "every command"),
         ("/stash", "continue an earlier session"),
         ("Esc / Ctrl+C", "stop a reply"),
@@ -1173,9 +1273,10 @@ def show_models(ui, arg, models, downloads, current):
     if live:
         ui.write("\n  " + ui.c(look.CYAN, live) + "\n")
     ui.write("\n  " + ui.c(look.BOLD, "How") + "\n")
-    for k, v in (("/models get NAME", "download in the background; keep chatting meanwhile"),
-                 ("/model NAME", "switch to a model on this PC (the conversation carries over)"),
-                 ("/model FILE.gguf", "use a GGUF file you already have"),
+    for k, v in (("/models", "pick one: switch to it, or download it"),
+                 ("/models get NAME", "download in the background; keep chatting meanwhile"),
+                 ("/models NAME", "switch to a model on this PC (the conversation carries over)"),
+                 ("/models FILE.gguf", "use a GGUF file you already have"),
                  ("sparecore list", "in a terminal: which models fit this PC's memory")):
         ui.write(f"    {ui.c(look.BRAND, f'{k:18}')} {v}\n")
 
@@ -1310,6 +1411,15 @@ def talk_to(port, model, out=None, why=None, home=None, ctx=None, models=None, c
                 return
             if text == "/exit":
                 return
+            # /models is the one models command: the picker (switch or download), /models NAME switches, /models get
+            # NAME downloads in the background, /models list shows the overview; /model stays as its old name
+            if text == "/models" or text.startswith("/models "):
+                arg = text[7:].strip()
+                first = arg.split()[0].lower() if arg else ""
+                if first == "list":
+                    text = "/models"
+                elif first not in ("get", "download", "pull"):
+                    text = ("/model " + arg).strip()
             if info(text):
                 continue
             if text in ("/clear", "/new") and getattr(ui, "title", None):
@@ -1415,7 +1525,12 @@ def talk_to(port, model, out=None, why=None, home=None, ctx=None, models=None, c
                 else:
                     return ("switch", target, [x for x in talk[len(first):]])
             elif text == "/permissions":
-                commands.permissions(ui, runtime, allowed)
+                opened = ui.panel_open("/permissions")   # full screen: a dialog over the chat
+                try:
+                    commands.permissions(ui, runtime, allowed)
+                finally:
+                    if opened:
+                        ui.panel_close()
             elif text == "/export" or text.startswith("/export "):
                 commands.export(ui, talk, text[7:].strip())
             elif text in ("/learn", "/init"):
@@ -1458,6 +1573,7 @@ def talk_to(port, model, out=None, why=None, home=None, ctx=None, models=None, c
                 if getattr(ui, "title", None):
                     ui.title.name(text)
                     ui.title.working(True)
+                trim_old_results(talk, ui, state)
                 mark = len(talk)
                 state.rewind.begin(mark, text)
                 talk.append({"role": "user", "content": text})
@@ -1472,6 +1588,11 @@ def talk_to(port, model, out=None, why=None, home=None, ctx=None, models=None, c
                     ed.start()   # typing goes on while the model works
                 try:
                     said = turn(port, model, talk, ui, state, runtime, allowed)
+                    if said and (nudge := missed_artifact(text, talk[mark:])):
+                        # a small model often writes the asked-for document into the chat: told once to save it
+                        talk.append({"role": "user", "content": nudge})
+                        ui.note("(the reply skipped its tools: asked again to use them)", look.GREY)
+                        turn(port, model, talk, ui, state, runtime, allowed)
                     sent = state.usage.chat["sent"] - before["sent"]
                     new = state.usage.chat["new"] - before["new"]
                     ui.done(time.monotonic() - began, state.speed, max(0, sent - new), state.web)

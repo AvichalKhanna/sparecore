@@ -53,7 +53,7 @@ def verb():
     return random.choice(VERBS)
 
 
-TOOL_NAMES = {"find_images": "Images", "download": "Download", "shell": "Shell", "exec": "Run", "read_file": "Read", "write_file": "Write", "edit_file": "Edit",
+TOOL_NAMES = {"agent": "Helpers", "find_images": "Images", "download": "Download", "shell": "Shell", "exec": "Run", "read_file": "Read", "write_file": "Write", "edit_file": "Edit",
               "list_dir": "List", "find_files": "Find", "grep": "Search", "web_search": "WebSearch", "web_fetch": "WebFetch",
               "research": "Research", "read_document": "ReadDocument", "create_artifact": "Create",
               "edit_document": "EditDocument", "convert_document": "Convert", "image_edit": "ImageEdit",
@@ -180,6 +180,121 @@ def guarded(fn):
     return run
 
 
+_CSI = re.compile(r"\x1b\[([0-9;?]*)([A-Za-z])|\x1b[78]|\x1b\][^\x07]*\x07")
+
+
+def _cell_w(ch):
+    import unicodedata
+    if unicodedata.combining(ch):
+        return 0
+    return 2 if unicodedata.east_asian_width(ch) in ("W", "F") or ord(ch) >= 0x1F300 else 1
+
+
+class Transcript:
+    """Everything the chat printed, as lines (with their colours), for the full-screen view: the window shows its
+    end, the mouse wheel and PgUp/PgDn scroll back through it above the pinned box, and at exit it is printed to the
+    normal screen. It follows the cursor moves the chat makes in place: \r, erase line (K, 2K), erase below (J) and
+    up (A), as the spinner, the menus and the helpers' board use them; other moves (absolute places) are not text."""
+    MAX = 8000
+
+    def __init__(self):
+        self.lines, self.row, self.at0 = [""], 0, False   # at0: the cursor at the line's start (text replaces it)
+        self.dropped = 0
+
+    def feed(self, text):
+        pos = 0
+        for m in _CSI.finditer(text):
+            if m.start() > pos:
+                self._text(text[pos:m.start()])
+            pos = m.end()
+            arg, cmd = m.group(1), m.group(2)
+            if cmd == "m":
+                self._put(m.group(0))
+            elif cmd == "A":
+                self.row = max(0, self.row - int(arg or 1))
+                self.at0 = True
+            elif cmd == "K":
+                if arg == "2" or self.at0:
+                    self.lines[self.row] = ""
+            elif cmd == "J" and not arg:
+                if self.at0:
+                    self.lines[self.row] = ""
+                del self.lines[self.row + 1:]
+        if pos < len(text):
+            self._text(text[pos:])
+
+    def _put(self, piece):
+        if self.at0:
+            self.lines[self.row] = ""
+            self.at0 = False
+        self.lines[self.row] += piece
+
+    def _text(self, t):
+        parts = t.split("\n")
+        for k, part in enumerate(parts):
+            if k:
+                self.row += 1
+                if self.row == len(self.lines):
+                    self.lines.append("")
+                    self.at0 = False
+                else:
+                    self.at0 = True
+            if "\r" in part:
+                part = part.rsplit("\r", 1)[1]
+                self.at0 = True
+                if not part:
+                    continue
+            if part:
+                self._put(part)
+        if len(self.lines) > self.MAX:
+            cut = len(self.lines) - self.MAX + 1000
+            del self.lines[:cut]
+            self.row -= cut
+            self.dropped += cut
+
+    @staticmethod
+    def wrap(line, w):
+        """A line's screen rows at w columns, each starting with the colours still on from the row before."""
+        rows, cur, n, on = [], "", 0, ""
+        pos = 0
+        for m in list(re.finditer(r"\x1b\[[0-9;]*m", line)) + [None]:
+            end = m.start() if m else len(line)
+            for ch in line[pos:end]:
+                cw = _cell_w(ch)
+                if n + cw > w:
+                    rows.append(cur + "\x1b[0m")
+                    cur, n = on, 0
+                cur += ch
+                n += cw
+            if m:
+                seq = m.group(0)
+                on = "" if seq in ("\x1b[0m", "\x1b[m") else on + seq
+                cur += seq
+                pos = m.end()
+        rows.append(cur)
+        return rows
+
+    def tail(self, w, count, skip=0):
+        """(the last `count` screen rows after skipping `skip` rows from the end, rows in all, the cursor's row
+        counted from the end of all rows (0: the last), the cursor's column)."""
+        out, total, cur_back, col = [], 0, 0, 0
+        for i in range(len(self.lines) - 1, -1, -1):
+            rows = self.wrap(self.lines[i], w)
+            if i == self.row:
+                cur_back = total   # its last row, counted from the end
+                col = 0 if self.at0 else len(re.sub(r"\x1b\[[0-9;]*m", "", rows[-1]))
+            for r in reversed(rows):
+                if skip <= total < skip + count:
+                    out.append(r)
+                total += 1
+            if total >= skip + count and i < self.row:
+                break
+        return out[::-1], total, cur_back, col
+
+    def rows_total(self, w):
+        return sum(len(self.wrap(l, w)) for l in self.lines)
+
+
 class Ui:
     def __init__(self, out=None):
         self.out = out or sys.stdout
@@ -201,6 +316,11 @@ class Ui:
         self.info = ["", ""]     # the two lines under the bar
         self.panel = None        # a command's panel open on the alternate screen (its title): the bar and meters wait
         self.panel_dirty = False # written to since the last menu: closing it waits for a key so it can be read
+        self.T = Transcript()    # what the chat printed (the full-screen view scrolls through it)
+        self.alt = False         # full screen: the chat on the alternate screen, the box pinned, scrolling in the app
+        self.scroll = 0          # rows scrolled back from the end (0: following the conversation)
+        self.unseen = False      # output arrived while scrolled back
+        self.pin_mark = 0        # the transcript's line when full screen began: printed back to the normal screen at exit
 
     # ---------------------------------------------------------------- basics
     def c(self, style, text):
@@ -208,8 +328,18 @@ class Ui:
 
     def write(self, text):
         with self.lock:
+            if not self.panel and text:
+                self.T.feed(text)
+                if self.alt and self.scroll:
+                    self.unseen = True   # kept for when the view is back at the end; the scrolled-back page stays still
+                    return
             if self.panel:
                 self.panel_dirty = self.panel_dirty or bool(text.strip())
+                if self.alt and text:   # full screen: the command's output goes into its dialog box, drawn over the chat
+                    self.pbuf.feed(text)
+                    self.out.write(self._dialog())
+                    self.out.flush()
+                    return
             elif self.fixed and self.typing and text:
                 # the cursor is in the box (the user is at the prompt): text printed there would scroll the whole
                 # screen, the box with it. It goes to the conversation's saved place instead, that place is
@@ -246,6 +376,16 @@ class Ui:
         if os.name != "nt" and not getattr(self, "editor", None):
             self.fixed = False   # macOS/Linux: the box needs the key reader; without it input() wrote under the bar
             return
+        if os.environ.get("SPARECORE_FULLSCREEN", "1") != "0":
+            # full screen, as Claude Code's: the chat on the alternate screen, where the terminal does not scroll the
+            # box away; the wheel comes as arrow keys (alternate scroll, 1007) and scrolls the transcript instead
+            self.alt = True
+            self.pin_mark = len(self.T.lines) - 1 + self.T.dropped
+            with self.lock:
+                self.out.write(ESC + "?1049h" + ESC + "?1007h" + ESC + "2J")
+                self.out.flush()
+            self.repaint()
+            return
         # the region above the bar (the cursor goes to its top): output fills it, then scrolls up under the bar
         self.write(ESC + f"1;{self.H - self.BAR - self.GAP}r" + ESC + "1;1H")
 
@@ -253,7 +393,15 @@ class Ui:
         k = getattr(getattr(self, "editor", None), "k", None)
         if hasattr(k, "cooked"):
             k.cooked()   # macOS/Linux: the terminal as it was
-        if self.fixed:
+        if self.fixed and self.alt:
+            self.fixed = self.alt = False
+            with self.lock:
+                # back to the normal screen, the conversation printed there (its lines since full screen began)
+                start = max(0, self.pin_mark - self.T.dropped)
+                body = "\n".join(self.T.lines[start:]).rstrip("\n ")
+                self.out.write(ESC + "r" + ESC + "?1007l" + ESC + "?1049l" + ESC + "0m" + body + "\n")
+                self.out.flush()
+        elif self.fixed:
             self.fixed = False
             self.write(ESC + "r" + ESC + f"{self.H};1H\n")
 
@@ -266,6 +414,17 @@ class Ui:
         size = shutil.get_terminal_size((self.W, self.H))
         if (size.lines, size.columns) == (self.H, self.W) or size.lines < 12:
             return False
+        if self.alt:
+            self.H, self.W = size.lines, size.columns
+            with self.lock:
+                self.out.write(ESC + "2J")
+                self.out.flush()
+            self.repaint()
+            self.bar(typing=self.typing)
+            ed = getattr(self, "editor", None)
+            if ed and self.typing:
+                ed.draw(True)
+            return True
         with self.lock:
             old_top = self.H - self.BAR - self.GAP
             self.H, self.W = size.lines, size.columns
@@ -289,7 +448,68 @@ class Ui:
         size = shutil.get_terminal_size((self.W, self.H))
         if (size.lines, size.columns) != (self.H, self.W) and size.lines >= 12:
             self.H, self.W = size.lines, size.columns
+            if self.alt:
+                with self.lock:
+                    self.out.write(ESC + "2J")
+                    self.out.flush()
+                self.repaint()
+                return
             self.write(ESC + f"1;{self.H - self.BAR - self.GAP}r" + ESC + f"{self.H - self.BAR - self.GAP};1H")
+
+    def region(self):
+        return self.H - self.BAR - self.GAP
+
+    def repaint(self):
+        """Full screen: the conversation's rows drawn above the box, its end (or the page scrolled back to); at the
+        end the cursor at the conversation's place (while typing: that place saved, the cursor back in the box)."""
+        if not self.alt or self.panel:
+            return
+        with self.lock:
+            B, w = self.region(), max(20, self.W)
+            rows, total, cur_back, col = self.T.tail(w, B, self.scroll)
+            top_pad = B - len(rows) if total > B else 0   # a short conversation starts at the top, as a fresh window
+            first = 1 + top_pad if total > B else 1
+            out = ESC + "?25l" + ESC + f"1;{B}r"
+            for k in range(B):
+                out += ESC + f"{k + 1};1H" + ESC + "2K"
+                j = k - (first - 1)
+                if 0 <= j < len(rows):
+                    out += rows[j] + ESC + "0m"
+            if self.scroll:
+                tag = f" \u2191 scrolled back {self.scroll} lines \u00b7 " + ("new output below \u00b7 " if self.unseen else "") + "End or Esc returns "
+                out += ESC + f"{B};{max(1, w - len(tag))}H" + ESC + "7m" + tag + ESC + "0m"
+            else:
+                self.unseen = False
+                crow = (len(rows) - 1 - cur_back) + first if total > B else (total - 1 - cur_back) + 1
+                crow = min(max(1, crow), B)
+                out += ESC + f"{crow};{min(col, w - 1) + 1}H"
+            if self.typing:
+                ed = getattr(self, "editor", None)
+                bcol = ed.row(self.W - 2)[1] if ed else 5
+                out += ("\x1b7" if not self.scroll else "") + ESC + f"{self.H - self.BAR + 2};{min(bcol, self.W - 1)}H" + ESC + "?25h"
+            elif not self.scroll and not self._spin:
+                out += ESC + "?25h"
+            self.out.write(out)
+            self.out.flush()
+
+    def scroll_by(self, rows):
+        """Full screen: the view moved back (rows > 0) or forward through the transcript; False when not full screen."""
+        if not self.alt or self.panel:
+            return False
+        B = self.region()
+        most = max(0, self.T.rows_total(max(20, self.W)) - B)
+        new = min(max(0, self.scroll + rows), most)
+        if new != self.scroll:
+            self.scroll = new
+            self.repaint()
+        return True
+
+    def scroll_end(self):
+        if self.alt and self.scroll:
+            self.scroll = 0
+            self.repaint()
+            return True
+        return False
 
     def bar(self, typing=False):
         """The box and the lines under it, drawn in place; the cursor goes back where it was (or into the box)."""
@@ -421,7 +641,13 @@ class Ui:
         with self.lock:
             # the cursor at the conversation's place first (while typing, the terminal's one saved place holds it):
             # entering the alternate screen saves the cursor, leaving it restores that same place
-            self.out.write(("\x1b8" if self.typing else "") + ESC + "?1049h" + ESC + "2J" + ESC + "H" + ESC + "?25l")
+            if self.alt:   # full screen: a dialog box over the bottom of the window, the conversation still above it
+                self.pbuf, self.pscroll, self.panel, self.panel_dirty = Transcript(), 0, title, False
+                self.out.write(self._dialog())
+                self.out.flush()
+                return True
+            else:
+                self.out.write(("\x1b8" if self.typing else "") + ESC + "?1049h" + ESC + "2J" + ESC + "H" + ESC + "?25l")
             w = max(40, self.W or self.width())
             head = f" {title} "
             self.out.write(self.c(BRAND, "\u256d\u2500") + self.c(BOLD, head) + self.c(BRAND, "\u2500" * max(0, w - len(head) - 4) + "\u256e")
@@ -438,7 +664,22 @@ class Ui:
         if ed:
             ed.paused = True
         try:
-            if self.panel_dirty and sys.stdin.isatty():
+            if self.panel_dirty and sys.stdin.isatty() and self.alt:
+                with self.lock:
+                    self.pwait = True
+                    self.out.write(self._dialog())
+                    self.out.flush()
+                while True:
+                    k = _read_key()
+                    if k in ("esc", "enter", "q", " "):
+                        break
+                    if k in ("up", "down"):   # a dialog longer than the window: the arrows (and the wheel) scroll it
+                        with self.lock:
+                            most = max(0, self.pbuf.rows_total(max(20, self.W - 4)) - (1 if self.pbuf.lines[-1] == "" else 0) - self._dialog_rows())
+                            self.pscroll = min(most, max(0, self.pscroll + (1 if k == "up" else -1) * 3))
+                            self.out.write(self._dialog())
+                            self.out.flush()
+            elif self.panel_dirty and sys.stdin.isatty():
                 with self.lock:
                     self.out.write("\n" + self.c(GREY, "  press Esc or Enter to return") + ESC + "?25l")
                     self.out.flush()
@@ -447,6 +688,19 @@ class Ui:
         except KeyboardInterrupt:
             pass
         finally:
+            if self.alt:
+                with self.lock:
+                    title, self.panel, self.pwait = self.panel, None, False
+                    self.out.write(ESC + "2J")
+                    self.out.flush()
+                if ed:
+                    ed.paused = False
+                self.write(self.c(GREY, f"  \u23bf {title} closed") + "\n")
+                self.repaint()
+                self.bar(self.typing)
+                if ed and self.typing:
+                    ed.draw(True)
+                return
             with self.lock:
                 out = ESC + "?1049l"   # the chat's screen back, the cursor at the conversation's place
                 if self.typing:   # the place saved again, the cursor back in the box
@@ -461,6 +715,46 @@ class Ui:
             self.write(self.c(GREY, f"  \u23bf {title} closed") + "\n")
             if self.fixed:
                 self.bar(self.typing)
+
+    def panel_clear(self):
+        """A menu drawn again from its top (/permissions after each switch): the dialog starts empty."""
+        if self.panel and self.alt:
+            with self.lock:
+                self.pbuf, self.pscroll = Transcript(), 0
+
+    def _dialog_rows(self):
+        """The dialog's content rows: as many as its text needs, at least 3, at most the window less 6 rows."""
+        total = self.pbuf.rows_total(max(20, self.W - 4)) - (1 if self.pbuf.lines[-1] == "" else 0)   # not the empty row after the last newline
+        return max(3, min(total, self.H - 6))
+
+    def _dialog(self):
+        """Full screen: the conversation's end in the rows above, and the command's dialog box over the bottom of the
+        window (where the typing box was): its title in the border, its text inside, the keys in the bottom border.
+        Returns the text to write (the caller holds the lock)."""
+        H, w = self.H, max(40, self.W)
+        iw = w - 4
+        ch = self._dialog_rows()
+        top = H - (ch + 2) + 1   # the dialog's first row
+        rows, total, _, _ = self.T.tail(w, top - 1, self.scroll)
+        first = 1 + (top - 1 - len(rows)) if total > top - 1 else 1
+        out = ESC + "?25l" + ESC + "r"
+        for k in range(top - 1):
+            out += ESC + f"{k + 1};1H" + ESC + "2K"
+            j = k - (first - 1)
+            if 0 <= j < len(rows):
+                out += rows[j] + ESC + "0m"
+        head = f" {self.panel} "
+        out += ESC + f"{top};1H" + ESC + "2K" + self.c(BRAND, "\u256d\u2500") + self.c(BOLD, head) + self.c(BRAND, "\u2500" * max(0, w - 3 - len(head)) + "\u256e")
+        trail = 1 if self.pbuf.lines[-1] == "" else 0
+        body, btotal, _, _ = self.pbuf.tail(iw, ch, self.pscroll + trail)
+        btotal -= trail
+        body = body + [""] * (ch - len(body))
+        for k, r in enumerate(body):
+            pad = max(0, iw - vis(r))
+            out += ESC + f"{top + 1 + k};1H" + ESC + "2K" + self.c(BRAND, "\u2502") + " " + r + ESC + "0m" + " " * pad + " " + self.c(BRAND, "\u2502")
+        keys = " Esc closes " + ("\u00b7 \u2191\u2193 scroll " if btotal > ch else "") if getattr(self, "pwait", False) else ""
+        out += ESC + f"{H};1H" + ESC + "2K" + self.c(BRAND, "\u2570") + self.c(GREY, keys) + self.c(BRAND, "\u2500" * max(0, w - 2 - len(keys)) + "\u256f")
+        return out
 
     @guarded
     def redraw_box(self):
@@ -811,13 +1105,16 @@ class Spinner(threading.Thread):
     def run(self):
         i = 0
         with self.ui.lock:
-            self.ui.out.write(ESC + "?25l" + self.frame(0))   # the first frame at once, the cursor hidden
+            if not self.ui.scroll:
+                self.ui.out.write(ESC + "?25l" + self.frame(0))   # the first frame at once, the cursor hidden
             self.ui.out.flush()
         while not self.halt.wait(0.08):
             i += 1
             with self.ui.lock:
                 if self.halt.is_set():
                     break
+                if self.ui.scroll:   # full screen, scrolled back: the page stays still
+                    continue
                 self.ui.out.write(self.frame(i))
                 self.ui.out.flush()
 
@@ -825,7 +1122,8 @@ class Spinner(threading.Thread):
         self.halt.set()
         self.join(0.5)
         with self.ui.lock:
-            self.ui.out.write("\r" + ESC + "K" + ESC + "?25h")
+            if not self.ui.scroll:
+                self.ui.out.write("\r" + ESC + "K" + ESC + "?25h")
             self.ui.out.flush()
         return time.monotonic() - self.t0
 
@@ -1767,7 +2065,8 @@ class PosixKeys:
                 seq += self._byte_char()
                 if seq[-1].isalpha() or seq[-1] == "~":
                     break
-            code = {"[A": "H", "OA": "H", "[B": "P", "OB": "P"}.get(seq)
+            code = {"[A": "H", "OA": "H", "[B": "P", "OB": "P", "[5~": "I", "[6~": "Q", "[H": "G", "[1~": "G",
+                    "[F": "O", "[4~": "O"}.get(seq)
             if code:
                 self.pending += ["\xe0", code]
             return   # anything else: not a key the box uses
@@ -1914,7 +2213,7 @@ class Editor:
         """A key: 'enter', 'back', 'clear', 'skip', or text."""
         ch = self.k.getwch()
         if ch in ("\x00", "\xe0"):
-            return {"H": "up", "P": "down"}.get(self.k.getwch(), "skip")
+            return {"H": "up", "P": "down", "I": "pgup", "Q": "pgdn", "G": "home", "O": "end"}.get(self.k.getwch(), "skip")
         if ch == "\x03":
             raise KeyboardInterrupt
         if ch == "\t":
@@ -1934,10 +2233,25 @@ class Editor:
     def apply(self, k):
         if k == "\n" and "\n" not in self.buf:
             self.pastes += 1
+        ui = self.ui
+        if k in ("pgup", "pgdn", "home", "end"):   # full screen: the conversation scrolled above the box
+            page = max(3, ui.region() - 2) if getattr(ui, "alt", False) else 0
+            if k == "end":
+                ui.scroll_end()
+            elif k == "home":
+                ui.scroll_by(10 ** 9)
+            else:
+                ui.scroll_by(page if k == "pgup" else -page)
+            return
         if k in ("up", "down"):
             n = len(self.matches())
             if n:
                 self.sel = (self.sel + (1 if k == "down" else -1)) % n
+            elif getattr(ui, "alt", False):   # the wheel (alternate scroll sends it as the arrows) or the arrows
+                ui.scroll_by(3 if k == "up" else -3)
+            return
+        if k == "clear" and getattr(ui, "scroll", 0):
+            ui.scroll_end()   # Esc while scrolled back: to the end, the text typed kept
             return
         if k == "tab":
             self.complete()
@@ -1975,6 +2289,7 @@ class Editor:
                 self.draw(True)
                 return "/more"
             if k == "enter":
+                self.ui.scroll_end()
                 m = self.matches()
                 if m and self.buf not in [c for c, _ in m]:
                     self.complete()   # Enter on a part of a command: the chosen one runs

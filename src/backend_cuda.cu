@@ -83,6 +83,7 @@ struct ColiCudaTensor {
     size_t scale_count;        /* scale elements: ue8m0 bytes for fmt=7, floats otherwise */
     int tracked;
     int weights_owned;
+    int planar;                /* sc_gemv_q6k.cuh's planes (coli_cuda_tensor_head_only): sc_gemv_q6p_launch reads it, nothing else */
 #ifdef COLI_ANS
     size_t archive_bytes;
     int compressed;
@@ -2300,8 +2301,18 @@ static inline int bd_mmq_takes(const DeviceContext *ctx, const ColiCudaTensor *t
 }
 /* cuda_chain.cu's: x unchanged since this thread's last matmul on the stream (bd_xq_quant keeps its quantization) */
 extern "C" void coli_cuda_bd_x_same(int on) { g_bd_x_same = on; }
+/* a Q6_K head into sc_gemv_q6k.cuh's planes (SC_Q6K_PLANAR=0: never) */
+extern "C" int coli_cuda_tensor_head_only(ColiCudaTensor *t) {
+    const char *e = std::getenv("SC_Q6K_PLANAR");
+    if (!t || t->planar || (e && *e == '0') || t->fmt != 114 || !t->weights || !sc_q6p_fits(t->I, t->O, (size_t)t->row_words * 4, t->weights)) return 0;
+    DeviceContext *ctx = find_ctx(t->device);
+    if (!select_ctx(ctx) || !sc_q6p_pack(t->weights, t->I, t->O)) { (void)cudaGetLastError(); return 0; }
+    t->planar = 1;
+    return 1;
+}
 static int bd_tensor_gemm(DeviceContext *ctx, ColiCudaTensor *t, float *y, const float *x, int S, cudaStream_t st);
 static int bd_tensor_gemv(DeviceContext *ctx, ColiCudaTensor *t, float *y, const float *x, int S, cudaStream_t st) {
+    if (t->planar) return sc_gemv_q6p_launch(y, x, t->weights, t->I, t->O, S, st) && cuda_ok(cudaGetLastError(), "planar q6k gemv launch");
     const bd_u32 *tab = bd_table(ctx);
     if (!tab || ((uintptr_t)x & 15)) return 0;
     /* the float form for every type and every row count: COLI_CUDA_BD_FLOAT=1 (tests), or
@@ -5351,10 +5362,66 @@ extern "C" int coli_cuda_pfgx_release(int device, int slot) {
     return x && slot >= 0 && slot < COLI_PFGX_SLOTS && cuda_ok(cudaEventRecord(x->rel[slot], 0), "pfgx release") &&
            cuda_ok(cudaStreamWaitEvent(x->cs, x->rel[slot], 0), "pfgx release wait");
 }
+/* coli_cuda_pfgx_release in two: done marks the default stream's kernels queued so far (those reading slot),
+ * reuse makes the copy stream's next uploads wait for that mark; between the two the copy stream runs ahead
+ * (an upload into another slot overlaps the kernels before it) */
+extern "C" int coli_cuda_pfgx_done(int device, int slot) {
+    PfgX *x = pfgx(device);
+    return x && slot >= 0 && slot < COLI_PFGX_SLOTS && cuda_ok(cudaEventRecord(x->rel[slot], 0), "pfgx done");
+}
+extern "C" int coli_cuda_pfgx_reuse(int device, int slot) {
+    PfgX *x = pfgx(device);
+    return x && slot >= 0 && slot < COLI_PFGX_SLOTS && cuda_ok(cudaStreamWaitEvent(x->cs, x->rel[slot], 0), "pfgx reuse");
+}
 /* the host waits until slot's uploads have read their source (it may be overwritten then) */
 extern "C" int coli_cuda_pfgx_sent(int device, int slot) {
     PfgX *x = pfgx(device);
     return x && slot >= 0 && slot < COLI_PFGX_SLOTS && cuda_ok(cudaEventSynchronize(x->up[slot]), "pfgx sent");
+}
+/* mine (MINE_PFG, grouped): a prompt chunk's routed experts several to a launch (sc_mmq_moe.cuh). The caller keeps
+ * the rows of a layer sorted by expert ("positions"); per batch of positions it uploads the experts' weights
+ * (pfgx_upload) and calls coli_cuda_pfgm_group for each group of up to SC_MOE_G of them, then
+ * coli_cuda_pfgm_combine folds the batch's outputs into the layer's sum, all on the default stream. */
+extern "C" int coli_cuda_pfgm_has(int fmt) { return fmt >= 100 && fmt < 143 && sc_moe_has(fmt - 100); }
+/* S rows of x (D floats) as int8 per 32 with a scale per 32: xq (S*D bytes), xd (S*D/32 floats) */
+extern "C" int coli_cuda_pfgm_xq(int device, const float *x_dev, int S, int D, int8_t *xq_dev, float *xd_dev) {
+    DeviceContext *ctx = find_ctx(device);
+    if (S < 1 || D % 32 || !x_dev || !xq_dev || !xd_dev || !select_ctx(ctx)) return 0;
+    sc_xq_rows_k<<<(unsigned)((S * (D / 32) + 127) / 128), 128>>>(x_dev, D, S, xq_dev, xd_dev);
+    return cuda_ok(cudaGetLastError(), "pfgm xq");
+}
+/* n experts (w[e]: gate's I rows then up's I rows, one matrix of 2I rows of type fmt_gu; down's D rows of fmt_d at
+ * w[e] + off_d; every row padded to words) on the positions r[e] .. r[e + 1] - 1 (a batch's: gu, hq/hd and y are
+ * indexed by them; x's row of position p is xrow[p] in xq/xd). y[p] = down(silu(gate x) * (up x)). */
+extern "C" int coli_cuda_pfgm_group(int device, int n, const void *const *w, size_t off_d, int fmt_gu, int fmt_d, int D, int I,
+                                    const int *r, const int *xrow, const int8_t *xq, const float *xd, float *gu,
+                                    int8_t *hq, float *hd, float *y) {
+    DeviceContext *ctx = find_ctx(device);
+    if (n < 1 || n > SC_MOE_G || !coli_cuda_pfgm_has(fmt_gu) || !coli_cuda_pfgm_has(fmt_d) || I % 256 || D % 256 || !select_ctx(ctx)) return 0;
+    const bd_u32 *tab = bd_table(ctx);
+    if (!tab) return 0;
+    const int pg = (int)((bd_file_row_bytes(fmt_gu, D) + 3) / 4 * 4), pd = (int)((bd_file_row_bytes(fmt_d, I) + 3) / 4 * 4);
+    ScMoeArgs ag, ad;
+    for (int e = 0; e < n; e++) {
+        ag.w[e] = static_cast<const uint8_t *>(w[e]); ad.w[e] = static_cast<const uint8_t *>(w[e]) + off_d;
+        if (((uintptr_t)w[e] & 3) || (off_d & 3)) return 0;
+    }
+    for (int e = 0; e <= n; e++) ag.r[e] = ad.r[e] = r[e];
+    const int rows = r[n] - r[0];
+    if (rows < 1) return 1;
+    if (!sc_moe_launch(fmt_gu - 100, ag, n, pg, xq, xd, xrow, gu, D, 2 * I, (const uint32_t *)tab, 0)) return cuda_ok(cudaGetLastError(), "pfgm gate|up"), 0;
+    const int nq = rows * (I / 32);
+    sc_moe_glu_q_k<<<(unsigned)((nq + 127) / 128), 128>>>(gu + (size_t)r[0] * 2 * I, I, rows, hq + (size_t)r[0] * I, hd + (size_t)r[0] * (I / 32));
+    if (!sc_moe_launch(fmt_d - 100, ad, n, pd, hq, hd, nullptr, y, I, D, (const uint32_t *)tab, 0)) return cuda_ok(cudaGetLastError(), "pfgm down"), 0;
+    return cuda_ok(cudaGetLastError(), "pfgm group");
+}
+/* out[s] (+)= the weighted outputs of row s's uses whose positions are in [p0, p1) (y's rows p - p0), in k order */
+extern "C" int coli_cuda_pfgm_combine(int device, const float *y, const int *pos, const float *wt, int K, int D, int S, int p0, int p1,
+                                      float *out, int first) {
+    DeviceContext *ctx = find_ctx(device);
+    if (S < 1 || K < 1 || D < 1 || S > 65535 || !select_ctx(ctx)) return 0;
+    sc_moe_combine_k<<<dim3((unsigned)((D + 255) / 256), (unsigned)S), 256>>>(y, pos, wt, K, D, S, p0, p1, out, first);
+    return cuda_ok(cudaGetLastError(), "pfgm combine");
 }
 /* mine (MINE_ZGPU): RAM the device's kernels read in place over the bus (zero-copy). Page-locked
  * and mapped into the device's address space; coli_cuda_host_unregister undoes it. */
@@ -6327,6 +6394,7 @@ extern "C" int coli_cuda_tensor_glu_async(ColiCudaTensor *tg, ColiCudaTensor *tu
         on = dec && !(b && *b == '0');
     }
     if (fault_injected() || !tg || !tu || !y_dev || !x_dev || S < 1 || tg->fmt < 100 || ((uintptr_t)x_dev & 15)) return 0;
+    if (tg->planar || tu->planar) return 0;   /* planes: the two matmuls apart (bd_tensor_gemv) */
 #if !(defined(__HIP__) || defined(__HIP_PLATFORM_AMD__))
     /* rows bd_mmg_k takes: the two matmuls apart on it (the caller's), the bits of the GEMVs and the product */
     if (bd_mmq_takes(find_ctx(tg->device), tg, S) && bd_mmq_takes(find_ctx(tu->device), tu, S)) return 0;

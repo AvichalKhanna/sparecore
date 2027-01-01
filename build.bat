@@ -61,7 +61,7 @@ if /i "%~1"=="engine" goto done
 
 :cuda
 if not defined CUDA_PATH (echo CUDA_PATH is not set: install the CUDA Toolkit & exit /b 1)
-if not defined CUDA_GENCODE set "CUDA_GENCODE=-gencode arch=compute_75,code=sm_75 -gencode arch=compute_86,code=sm_86 -gencode arch=compute_86,code=compute_86"
+if not defined CUDA_GENCODE set "CUDA_GENCODE=-gencode arch=compute_61,code=sm_61 -gencode arch=compute_75,code=sm_75 -gencode arch=compute_86,code=sm_86 -gencode arch=compute_89,code=sm_89 -gencode arch=compute_89,code=compute_89"
 set "VSWHERE=%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe"
 set "VS="
 for /f "usebackq tokens=*" %%i in (`"%VSWHERE%" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VS=%%i"

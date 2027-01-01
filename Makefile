@@ -63,7 +63,7 @@ endif
 ifeq ($(CUDA),1)
 CUDA_HOME ?= /usr/local/cuda
 NVCC      ?= $(CUDA_HOME)/bin/nvcc
-CUDA_GENCODE ?= -gencode arch=compute_75,code=sm_75 -gencode arch=compute_86,code=sm_86 -gencode arch=compute_86,code=compute_86
+CUDA_GENCODE ?= -gencode arch=compute_61,code=sm_61 -gencode arch=compute_75,code=sm_75 -gencode arch=compute_86,code=sm_86 -gencode arch=compute_89,code=sm_89 -gencode arch=compute_89,code=compute_89
 CFLAGS    += -DCOLI_CUDA
 # glibc 2.41 and newer declare functions nvcc's own headers declare too. A g++ newer than nvcc accepts (14 for CUDA
 # 12.9): NVCCFLAGS="-ccbin g++-14"

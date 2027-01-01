@@ -30,7 +30,15 @@ title, labels, series: [{name, values}]} for numbers over time or shares, `stats
 for comparisons, `quote` {text, by} for a strong line, `image` (a link from find_images or a local file) beside the bullets; \
 use images or charts on at least a third of the slides, and give every slide speaker notes of 2-4 sentences. find_images finds free photos; \
 download saves any file from the web into the user's Downloads\\SpareCore folder. When a tool fails, read its \
-error and try another way."""
+error and try another way. \
+When the user asks for an artifact, document, report, page, deck or slides, CALL create_artifact with the content: \
+never paste the document into your reply. When they say search, research or look up, or the answer needs current \
+facts, call research (or web_search) first. Search queries are short: 3-8 keywords, no long sentences. \
+You CAN run code, scripts, games and apps on this computer: write the file with write_file, then start it with shell \
+or exec (background: true for games, GUI apps and servers). Never tell the user you cannot run, execute, open or \
+install something: do it with your tools."""
+import subagents   # the agent tool: helpers with a fresh context for big work (subagents.py)
+SYSTEM += subagents.SYSTEM_LINE
 
 
 def _known_folders():
@@ -67,7 +75,7 @@ class ExecCore:
         spec = json.loads(info.stdout)
         self.tools, self.ask = spec["tools"], set(spec["ask"])
         import assets   # the app's own tools (images from the web, downloads): answered here, not by exec-core
-        self.tools = self.tools + assets.TOOLS
+        self.tools = self.tools + assets.TOOLS + [subagents.TOOL]
         self.ask |= assets.NAMES
         flags = subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0   # Ctrl+C stops a tool call, not the runtime
         self.proc = subprocess.Popen([str(exe), "serve"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
@@ -99,7 +107,7 @@ class ExecCore:
         self.proc.stdin.flush()
         if not hasattr(self, "early"):
             self.early = {}   # answers that came for another call (a call made while this one waited)
-        idle = getattr(self, "idle", None)
+        idle = getattr(self, "idle", None) if threading.current_thread() is threading.main_thread() else None   # a helper thread draws nothing
         while True:
             if rid in self.early:
                 answer = self.early.pop(rid)
@@ -159,6 +167,10 @@ def main_arg(name, arguments):
            "search_docs": "query", "recall": "query", "grep": "pattern", "find_files": "pattern", "process_stop": "id",
            "process_output": "id"}.get(name, "path")
     main = a.get(key) or a.get("path") or a.get("url") or ""
+    if name == "agent":
+        tasks = a.get("tasks") or []
+        tasks = [tasks] if isinstance(tasks, str) else tasks
+        main = f"{len(tasks)} helper{'s' if len(tasks) != 1 else ''}: " + " | ".join(str(t)[:60] for t in tasks)
     if name == "exec":
         main = " ".join([str(main), *map(str, a.get("args") or [])])
     if name in ("grep", "find_files") and a.get("path"):

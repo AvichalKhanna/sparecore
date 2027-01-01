@@ -19,6 +19,7 @@
 #include "backend_gpu_compat.h"
 #define COLI_CUDA_CHAIN_NO_WRAPPERS
 #include "cuda_chain.h"
+#include "sc_attn_sage.cuh"   /* prompt attention without mma (SC_SAGE=1) */
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -1865,6 +1866,13 @@ static int cc_attn_f2_go(CcCtx *c, CcBuf *q, CcBuf *kc, CcBuf *vc, CcBuf *o, CcB
 #if !defined(__HIP__) && !defined(__HIP_PLATFORM_AMD__)
     if (cc_uses_feature(c, Q36_FLASH_ATTN) && !sel && !win && !sk && !ring && 64 % G == 0)
         return cc_tiled_attn_f2_go<KT>(c, q, kc, vc, o, gate, p, G, win, sk, so, ring, use_two_warps);
+    /* a GPU without tensor cores (sm_75's TU116/TU117 run mma at a tenth of their float16 FMA rate): int8 Q K^T
+     * and float16 P V on the CUDA cores (sc_attn_sage.cuh, SC_SAGE=1) */
+    if (!sel && !win && !sk && !ring && p->S > 1 &&
+        sc_attn_sage_launch<KT>(fp(q), kvp<KT>(kc), kvp<KT>(vc), fpw(o), p->has_gate ? fp(gate) : nullptr, p->S, p->H, p->KVH, p->hd,
+            p->pos_base, p->cap, p->q_off, p->q_row, p->q_seg, p->k_off, p->v_off, p->o_off, p->o_row, p->has_gate,
+            p->g_off, p->g_row, p->g_seg, p->scale, c->stream))
+        return 1;
     static int on = -1;
     if (on < 0) { const char *e = getenv("COLI_CUDA_CHAIN_FLASH2"); on = !(e && *e == '0'); }
     if (!on || c->major * 10 + c->minor < 75 || (p->hd != 64 && p->hd != 128 && p->hd != 256) ||
@@ -1890,6 +1898,22 @@ static int cc_attn_f2_go(CcCtx *c, CcBuf *q, CcBuf *kc, CcBuf *vc, CcBuf *o, CcB
         coli_launch(cc_attn_f2<64, 4, 64, true, KT>, fg, 128, cc_f2_smem_bytes<64, 4, 64, true>(), c->stream,
             fp(q), kvp<KT>(kc), kvp<KT>(vc), fpw(o), fp(gate), *p, G, win, sk, so, ring, (const int *)nullptr);
     } else if (p->hd == 128) {
+        /* COLI_F2_VAR (tests): 1 blocks of 32 keys (17 KiB of shared memory: three blocks an SM where 64 keys fit
+         * one), 2 eight warps (128 query rows a block), 3 eight warps, 32 keys, Q in shared memory */
+        static int var = -1;
+        if (var < 0) { const char *e = getenv("COLI_F2_VAR"); var = e && *e ? atoi(e) : 0; }
+        if (var == 1)
+            coli_launch(cc_attn_f2<128, 4, 32, true, KT>, fg, 128, cc_f2_smem_bytes<128, 4, 32, true>(), c->stream,
+                fp(q), kvp<KT>(kc), kvp<KT>(vc), fpw(o), fp(gate), *p, G, win, sk, so, ring, (const int *)nullptr);
+        else if (var == 2 && 128 % G == 0)
+            coli_launch(cc_attn_f2<128, 8, 64, true, KT>, dim3((unsigned)((p->S + 128 / G - 1) / (128 / G)), (unsigned)p->KVH), 256,
+                cc_f2_smem_bytes<128, 8, 64, true>(), c->stream,
+                fp(q), kvp<KT>(kc), kvp<KT>(vc), fpw(o), fp(gate), *p, G, win, sk, so, ring, (const int *)nullptr);
+        else if (var == 3 && 128 % G == 0)
+            coli_launch(cc_attn_f2<128, 8, 32, false, KT>, dim3((unsigned)((p->S + 128 / G - 1) / (128 / G)), (unsigned)p->KVH), 256,
+                cc_f2_smem_bytes<128, 8, 32, false>(), c->stream,
+                fp(q), kvp<KT>(kc), kvp<KT>(vc), fpw(o), fp(gate), *p, G, win, sk, so, ring, (const int *)nullptr);
+        else
         coli_launch(cc_attn_f2<128, 4, 64, true, KT>, fg, 128, cc_f2_smem_bytes<128, 4, 64, true>(), c->stream,
             fp(q), kvp<KT>(kc), kvp<KT>(vc), fpw(o), fp(gate), *p, G, win, sk, so, ring, (const int *)nullptr);
     } else {   /* blocks of 32 keys where the card gives 66 KiB, else of 16 (49.5 KiB: a T4 gives 64) */
@@ -3767,12 +3791,26 @@ static int cc_begin(void) {
     g_st.frames++;
     return 1;
 }
+static int cc_flush_on(int dev);
+static int cc_frame_flush_on(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("SC_FRAME_FLUSH"); on = !(e && *e == '0'); }
+    return on;
+}
 static int cc_submit(int wait) {
     CcCtx *c = live();
     if (!c) return 0;
     c->in_frame = 0;
     if (!cc_ok(c, cudaEventRecord(c->ev, c->stream), "frame event")) return 0;
     c->ev_pending = 1;
+    /* a frame the host does not wait for goes to the device now where the driver batches launches (WDDM):
+     * a decode token's 36 frames reached a GTX 1650 about 5 ms after the first launch (Qwen3-4B: 836 kernels,
+     * 5.4 ms of launches, then 14.3 ms waiting), the device idle meanwhile. SC_FRAME_FLUSH=0: not */
+    if (!wait && cc_frame_flush_on() && cc_flush_on(c->device)) {
+        const cudaError_t r = cudaStreamQuery(c->stream);
+        if (r == cudaErrorNotReady) (void)cudaGetLastError();
+        else if (!cc_ok(c, r, "frame flush")) return 0;
+    }
     if (!wait) return 1;
     double t0 = cc_now_ms();
     int ok = cc_ok(c, cudaEventSynchronize(c->ev), "frame wait");
@@ -4205,6 +4243,12 @@ static int cc_rope_f16(CcBuf *x, CcBuf *v, CcBuf *cs, const CcRope *p, int seg) 
  * of exp(score - m) and acc[d] = sum exp(score - m) V[t][d] into the scratch; mode 1: a
  * block a (head, row): the blocks joined, acc / l, the gate. COLI_CUDA_ATTN_DEC=0 never. */
 #define CC_ATTN_DEC_MIN 128
+/* SC_ATTN_DEC_MIN: from how many positions a decode row takes the split blocks (CC_ATTN_DEC_MIN by default) */
+static int cc_attn_dec_min(void) {
+    static int v = -1;
+    if (v < 0) { const char *e = getenv("SC_ATTN_DEC_MIN"); v = e && *e ? atoi(e) : CC_ATTN_DEC_MIN; if (v < 1) v = 1; }
+    return v;
+}
 /* the positions a block of cc_attn_dec_k takes for a row of n positions over H heads, as a
  * decode step of that row alone chooses it: 64, doubled to 256 at most while there would be
  * more than 1024 blocks */
@@ -4623,10 +4667,10 @@ static int cc_attn_t(CcBuf *q, CcBuf *kc, CcBuf *vc, CcBuf *o, CcBuf *gate, CcBu
     const int *sp = (const int *)fp(sel);
     int lists = 0;
     if (p->sel_row > 0) { const char *e = getenv("COLI_CUDA_ATTN_DEC_SEL"); lists = !(e && *e == '0') && sp; }
-    if (dec && (p->sel_row <= 0 ? fk : lists) && p->S <= max_dec_rows && last >= CC_ATTN_DEC_MIN) {
+    if (dec && (p->sel_row <= 0 ? fk : lists) && p->S <= max_dec_rows && last >= cc_attn_dec_min()) {
         /* each row as a decode step of it alone: its own blocks of positions (cc_attn_dec_len),
          * and the rows whose positions are fewer than CC_ATTN_DEC_MIN through cc_attn_k */
-        int k = CC_ATTN_DEC_MIN - (p->pos_base + 1);
+        int k = cc_attn_dec_min() - (p->pos_base + 1);
         if (k > 0) {
             CcAttn a = *p; a.S = k;
             coli_launch(cc_attn_k<KT>, dim3((unsigned)p->H, (unsigned)k), 128, 0, c->stream, fp(q), kvp<KT>(kc), kvp<KT>(vc), fpw(o), fp(gate), sp, a, 0, nullptr, 0, 0);
