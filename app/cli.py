@@ -1189,7 +1189,7 @@ def show_commands(args=None):
     last = config().get("last")
     say("")
     if last and last in installed():
-        say(f"  {c('1', 'Last used')}   sparecore chat {last}")
+        say(f"  {c('1', 'Last used')}   sparecore           {c('2', f'(starts the coding agent with {last})')}")
     else:
         say(f"  {c('1', 'First time?')} sparecore           {c('2', '(checks this PC, finds or downloads a model, starts the agent)')}")
     say(f"  {c('2', 'More on a command: sparecore COMMAND --help  |  github.com/AvichalKhanna/sparecore')}")
