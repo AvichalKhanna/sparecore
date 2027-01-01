@@ -3180,7 +3180,7 @@ static void q36cc_paged_pick(const Cfg *c) {
     int all = 1;
     for (int i = 0; i < c->n_layers; i++) all &= c->is_attn[i] != 0;
     const char *arch = g_gguf ? gguf_get_str(&g_gg, "general.architecture") : NULL;
-    const int fam = arch && (!strcmp(arch, "qwen3") || !strcmp(arch, "qwen3moe"));
+    const int fam = arch && !strcmp(arch, "qwen3moe");   /* the MoE 30B: the VRAM win; dense qwen3 keeps int8 + Quest */
     const int on = e && *e ? *e == '1' : fam;
     g_q36cc_paged_dflt = on && all && q36cc_kv4_able(c) ? 4 : 8;
     const char *q = getenv("SPARECORE_KV_PAGED_Q");
