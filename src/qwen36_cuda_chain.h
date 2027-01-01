@@ -3259,16 +3259,21 @@ static int q36cc_paged_on(Q36CChain *ch, Model *m, int reach) {
 /* Back to the exact mirrors: the host's rows brought current for every position the device holds (dequantized),
  * then every mirror dropped; the next step reallocates float16 mirrors and uploads what it needs from the host.
  * 0 when the rows could not come down (the paged KV stays). */
-static int q36cc_paged_off(Q36CChain *ch, Model *m) {
+static int q36cc_paged_off(Q36CChain *ch, Model *m, int keep) {
+    const double t0 = tm_now();
     q36cc_dm_flush_books(ch, m);
-    if (!q36cc_kv_sync(ch, m, INT_MAX) || !cc_finish()) {
+    int back = 0;
+    for (int i = 0; i < m->c.n_layers; i++) if (m->c.is_attn[i] && ch->kv_valid[i] > back) back = ch->kv_valid[i];
+    if (back > keep) back = keep;
+    if (!q36cc_kv_sync(ch, m, keep) || !cc_finish()) {
         fprintf(stderr, "[kvpaged] the KV rows did not come back to the host: the paged KV stays\n");
         return 0;
     }
     q36cc_paged_drop(ch, m);
     g_q36cc_paged = 0;
     for (int i = 0; i < m->c.n_layers; i++) ch->kv_host[i] = INT_MAX;   /* the host's rows are the cache again */
-    fprintf(stderr, "[kvpaged] a new conversation: the KV is exact (float16) again\n");
+    fprintf(stderr, "[kvpaged] a new conversation: the KV is exact (float16) again (%d positions back on the host, %.0f ms)\n",
+            back, tm_now() - t0);
     return 1;
 }
 /* Before a step from pos_base over S rows (outside a frame): the paged KV takes over where the step reaches the
@@ -3295,7 +3300,7 @@ static void q36cc_paged_auto(Q36CChain *ch, Model *m, int pos_base, int S) {
 static void q36cc_paged_new_request(Model *m) {
     Q36CChain *ch = q36cc_of(m);
     if (!g_q36cc_paged || q36cc_paged_env() != 0 || !ch || !ch->ok || ch->failed) return;
-    q36cc_paged_off(ch, m);
+    q36cc_paged_off(ch, m, INT_MAX);
 }
 
 /* Every layer for S rows from host rows xh, the last nlogits rows' logits into `logit`;
