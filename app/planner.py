@@ -32,6 +32,8 @@ VRAM_KEPT_GIB = 1.5       # of the free VRAM: the conversation, staging buffers 
 COMMIT_SPARE_GB = 0.9     # beyond the cache and the GPU's part: the conversation, the CUDA context, and some room
 VRAM_WHOLE_KEPT_GIB = 0.6 # a model with no experts that fits whole: the KV cache, the chain's buffers and the display
 DEFAULT_CTX = 8192        # the engine's context where none is given (Q36_MAXT)
+CONTEXTS = (32768, 16384)  # tried in turn when the user gives no --ctx: the largest whose KV cache fits (else DEFAULT_CTX)
+KV_SHARE = 0.5            # of the memory left after the model, the engine and the reserve: what the KV cache may take
 MULTI_CHATS = 4           # conversations at once where the whole model is on the card (the engine runs as many as its
                           # memory holds, the others wait; a model split across memory takes one)
 VRAM_LEAST_GIB = 0.8      # below this the GPU is not worth starting
@@ -67,7 +69,9 @@ def facts_of(reader):
     heads, kv_heads = number("attention.head_count"), number("attention.head_count_kv")
     key = number("attention.key_length") or (number("embedding_length") // heads if heads else 0)
     value = number("attention.value_length") or key
-    kv_token = layers * (kv_heads or heads) * (key + value) * 2   # bytes a position of a float16 KV cache, every layer
+    every = number("full_attention_interval")   # hybrid models (Qwen3.6): one attention layer in `every`, the rest keep no KV
+    kv_layers = layers // every if every > 1 else layers
+    kv_token = kv_layers * (kv_heads or heads) * (key + value) * 2   # bytes a position of a float16 KV cache, all layers
     return {"arch": arch, "name": meta.get("general.name") or "", "layers": layers, "experts": number("expert_count"),
             "kv_token_bytes": kv_token,
             "topk": number("expert_used_count"), "expert_bytes": experts, "embed_bytes": embed,
@@ -97,6 +101,28 @@ def _vulkan(facts, cards, igpu, env, warnings):
         return 0.0, False
     env.update(settings)
     return vram, False
+
+
+def pick_context(facts, free, total, dense, embed, on_gpu, moe, used, vram):
+    """The context for a start with no --ctx: 32768, else 16384, else DEFAULT_CTX, the first whose KV cache (float16,
+    kv_token_bytes a position) beyond DEFAULT_CTX's takes at most KV_SHARE of the RAM left after the engine, the
+    model's part in RAM, one token's experts and the reserve; and, for a model held whole on the card, whose cache in
+    int8 (the paged KV) fits the card beside it. The engine allocates KV rows as a conversation grows, so a larger
+    ceiling costs nothing until a conversation is that long; the squeeze starts before it is full."""
+    kv = facts.get("kv_token_bytes") or 0
+    if not kv:
+        return DEFAULT_CTX
+    room = free - ENGINE_GB - (0 if on_gpu else dense) - max(RESERVE_GB, RESERVE_SHARE * total)
+    if moe:
+        slot = facts["expert_bytes"] / GB / max(1, facts["layers"] * facts["experts"])
+        room -= min(facts["topk"] or 1, facts["experts"]) * facts["layers"] * slot
+    card = None
+    if used and vram and not moe and on_gpu:
+        card = used.get("free", 0) / GIB - (WDDM_KEPT_GIB if os.name == "nt" else 0) - (dense + embed) * GB / GIB - KV_SCRATCH_GIB
+    for c in CONTEXTS:
+        if kv * (c - DEFAULT_CTX) / GB <= KV_SHARE * max(0.0, room) and (card is None or kv * c / 2 / GIB <= card):
+            return c
+    return DEFAULT_CTX
 
 
 def make_plan(facts, snap, use_gpu=True, backends=("cuda",), igpu=False, ctx=None):
@@ -161,6 +187,11 @@ def make_plan(facts, snap, use_gpu=True, backends=("cuda",), igpu=False, ctx=Non
     # KV cache on the card while there is room and holds a prompt's chunks to 256 rows so a long one fits beside them
     # (the same prompt time: 6.83 s against 6.87 for 1000 tokens). A model split across memory takes one: there the
     # others' state went through the host and the engine ran out of memory. "multi" in the plan: the server's slots.
+    if ctx is None:   # no --ctx: the largest context whose float16 KV cache fits beside the model, else the engine's 8192
+        ctx = pick_context(facts, free, total, dense, embed, on_gpu, moe, used, vram)
+        if ctx != DEFAULT_CTX:
+            env["Q36_MAXT"] = str(ctx)
+    kv_extra = max(0, (facts.get("kv_token_bytes") or 0) * ((ctx or DEFAULT_CTX) - DEFAULT_CTX) / GB)   # kept out of the expert cache
     whole_on_card = bool(vram) and not moe and not shared and "COLI_VULKAN" not in env and dense + embed <= vram * GIB / GB
     multi = MULTI_CHATS if whole_on_card else 1
     # each conversation's KV cache is also held in RAM at the full context (the engine allocates them at start and
@@ -212,7 +243,7 @@ def make_plan(facts, snap, use_gpu=True, backends=("cuda",), igpu=False, ctx=Non
     if moe:
         slot = facts["expert_bytes"] / GB / (facts["layers"] * facts["experts"])
         least = min(facts["topk"] or 1, facts["experts"]) * facts["layers"] * slot   # one token's experts
-        cache = min(facts["expert_bytes"] / GB, max(least, free - in_ram - reserve))
+        cache = min(facts["expert_bytes"] / GB, max(least, free - in_ram - reserve - kv_extra))
         need = in_ram + least + TIGHT_GB
         env["RAM_GB"] = f"{dense + embed + LOAD_GB + cache:.2f}"
         slots = min(facts["experts"], int(cache / (facts["layers"] * slot) + 1e-6))

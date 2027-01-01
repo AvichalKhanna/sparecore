@@ -52,6 +52,16 @@ def running_model(port, timeout=3):
         return None
 
 
+def server_context(port, timeout=3):
+    """The context the engine on this port runs with (context_length in /v1/models), None when it does not say."""
+    try:
+        with _opener.open(f"http://127.0.0.1:{port}/v1/models", timeout=timeout) as r:
+            n = json.load(r)["data"][0].get("context_length")
+        return int(n) if n else None
+    except (OSError, ValueError, LookupError, TypeError):
+        return None
+
+
 def open_shells(runtime):
     """[(id, label)] of the background programs still running (exec-core's process_list)."""
     if not runtime:
@@ -184,18 +194,55 @@ def _size(m):
     return len(json.dumps(m, ensure_ascii=False)) // 3   # tokens, roughly (on the high side)
 
 
-def fit_context(talk, ui, state, attempt):
+SUMMARY_TOKENS = 450       # about what a summary of older messages costs to write (300 words)
+SUMMARY_MAX_S = 20         # longer than this to write one: older messages are dropped instead (recall keeps them)
+
+
+def summary_is_slow(state):
+    """True when writing a summary would take longer than SUMMARY_MAX_S at the writing speed measured on this
+    model's replies. Then the older messages are dropped (no model call; recall still finds them) instead of the
+    server writing a summary and the engine reading everything again after it. Unknown speed: the summary."""
+    speed = getattr(state, "speed", None)
+    return bool(speed) and SUMMARY_TOKENS / speed > SUMMARY_MAX_S
+
+
+def room_before_request(talk, ui, state, tools):
+    """Called before every request: with a slow writer, a conversation near the server's squeeze point is made
+    smaller here first (old tool results cut, then the oldest exchanges dropped), so no summary has to be written.
+    Returns the context_compaction value for the request: "off" when this side keeps it small, else "auto"."""
+    if not summary_is_slow(state) or not state.ctx:
+        return "auto"
+    measured = getattr(state, "measured_at", 0)
+    if measured:
+        est = state.used + sum(len(json.dumps(m, ensure_ascii=False)) for m in talk[measured:]) // 4
+    else:
+        est = sum(_size(m) for m in talk) + (len(json.dumps(tools)) // 4 if tools else 0)
+    head = 1 if talk and talk[0].get("role") == "system" else 0
+    msgs = sum(_size(m) for m in talk[head:])
+    fixed = max(0, est - msgs)   # the instructions and the tools: no squeeze makes them smaller
+    # only when dropping messages frees real room: a short chat beside a large system prompt is left alone
+    if est > 0.62 * state.ctx and msgs > 1500:
+        goal = max(800, int(0.5 * state.ctx - fixed)) + (_size(talk[0]) if head else 0)
+        fit_context(talk, ui, state, 0, goal=goal, keep_last=True, why=f"writing speed {state.speed:.0f} tok/s: a summary would take "
+                                                       f"about {SUMMARY_TOKENS / state.speed:.0f} s, so older messages are dropped instead")
+    return "off"
+
+
+def fit_context(talk, ui, state, attempt, why=None, goal=None, keep_last=False):
     """The conversation made to fit when the server refuses it as too long: first every tool result cut to its
     start (also the newest), then, if it is still too long, the oldest exchanges dropped (whole: a call keeps its
     result), with a note where they were. The system prompt, the first request and the newest messages stay. True
     when something was cut."""
     ctx = state.ctx or 16384
-    goal = int(ctx * (0.55 if attempt == 0 else 0.4))
+    goal = goal or int(ctx * (0.55 if attempt == 0 else 0.4))
     before = sum(_size(m) for m in talk)
     ui.stop_spin()
-    ui.note(f"Context limit reached (about {before / 1000:.1f}k of {ctx // 1000}k tokens): squeezing to continue...", look.YELLOW)
+    ui.note(f"Context limit reached (about {before / 1000:.1f}k of {ctx // 1000}k tokens): squeezing to continue"
+            + (f" ({why})" if why else "") + "...", look.YELLOW)
     cut = False
-    for m in talk:
+    users = [k for k, m in enumerate(talk) if m.get("role") == "user"]
+    upto = users[-1] if keep_last and users else len(talk)   # keep_last: the newest exchange, unread results too, stays whole
+    for m in talk[:upto]:
         c = m.get("content")
         if m.get("role") == "tool" and isinstance(c, str) and len(c) > 900:
             m["content"] = c[:700] + f"\n\n(cut to fit the context: {len(c) - 700:,} more characters. Call the tool again for them.)"
@@ -309,7 +356,8 @@ def reply(port, model, talk, ui, state, tools=None, calls=None):
     model makes are put in `calls` ([{id, type, function: {name, arguments}}])."""
     # the reply may use what is left of the context (the server keeps a quarter free and compacts when needed):
     # a fixed 4096 cut long files off at ~400 lines
-    body = {"model": model, "messages": [{k: v for k, v in m.items() if k != "short"} for m in talk], "max_tokens": max(4096, state.ctx or 32768), "stream": True, "context_compaction": "auto",
+    compaction = room_before_request(talk, ui, state, tools)   # a slow writer: older messages dropped, no summary
+    body = {"model": model, "messages": [{k: v for k, v in m.items() if k != "short"} for m in talk], "max_tokens": max(4096, state.ctx or 32768), "stream": True, "context_compaction": compaction,
             "stream_options": {"include_usage": True}}
     if tools:
         body["tools"] = tools
@@ -1141,7 +1189,7 @@ def ask_line(ui, question):
             ed.paused = False
 
 
-def switch_here(ui, switch, target, model, state):
+def switch_here(ui, switch, target, model, state, port=None):
     """The model changed with the chat's screen kept: a spinner while the engine restarts. Returns the new model's
     id, or None when it did not start (the one before runs again)."""
     name = Path(target).name
@@ -1167,6 +1215,8 @@ def switch_here(ui, switch, target, model, state):
         if line.strip() and not line.startswith("Starting"):
             ui.note(line.strip())
     state.used = 0
+    if port:
+        state.ctx = server_context(port) or state.ctx   # the new model may run with another context
     if getattr(state, "usage", None):
         state.usage.reset_context()
     ui.set_info(new, 0, state.ctx)
@@ -1192,7 +1242,7 @@ def warm_up(port, model, first, tools, ui):
         try:
             req = urllib.request.Request(f"http://127.0.0.1:{port}/v1/chat/completions", json.dumps(body).encode(),
                                          {"Content-Type": "application/json"})
-            _opener.open(req, timeout=1800).read()
+            _opener.open(req, timeout=300).read()   # never a box that counts for half an hour
             took = time.monotonic() - t0
             ui.placeholder = None
             ui.ready.set()
@@ -1329,6 +1379,7 @@ def talk_to(port, model, out=None, why=None, home=None, ctx=None, models=None, c
     runtime, note = agent_tools.start(home)
     allowed = set()   # tools the user said may run without asking (until the chat ends)
     first = [{"role": "system", "content": agent_tools.SYSTEM}] if runtime else []
+    ctx = ctx or server_context(port)   # the engine's real context: the squeeze and the bar count against it
     state = State(ctx)
     state.log = agent_tools.Transcript(home, model)
     state.usage = commands.Usage(home)
@@ -1354,7 +1405,7 @@ def talk_to(port, model, out=None, why=None, home=None, ctx=None, models=None, c
     if getattr(ui, "editor", None):   # what the / suggestions offer
         ui.editor.commands = sorted([(k.split()[0], v) for k, v in HELP if k.startswith("/")] +
                                     [("/help", "all commands"), ("/stop", "stop a background program (/stop bg1)")])
-    ui.set_info(model, 0, ctx)
+    ui.set_info(model, 0, state.ctx)
     ui.meter = None
     if ui.fixed and os.environ.get("SPARECORE_METER") != "0":
         import meter
@@ -1474,8 +1525,8 @@ def talk_to(port, model, out=None, why=None, home=None, ctx=None, models=None, c
                 state.usage.reset_context()
                 if state.log:
                     state.log.add("Note", "(the user cleared the context here; what follows is a fresh start)")
-                ui.header(model, len(runtime.tools) if runtime else 0, None, ctx)
-                ui.set_info(model, 0, ctx)
+                ui.header(model, len(runtime.tools) if runtime else 0, None, state.ctx)
+                ui.set_info(model, 0, state.ctx)
                 ui.bar()
                 ui.note("Context cleared. Earlier messages stay in the transcript: ask about them and the model can recall them.")
                 continue
@@ -1574,7 +1625,7 @@ def talk_to(port, model, out=None, why=None, home=None, ctx=None, models=None, c
                                 if go:
                                     return ("switch", m["target"], [x for x in talk[len(first):]])
                             elif switch:
-                                new = switch_here(ui, switch, m["target"], model, state)
+                                new = switch_here(ui, switch, m["target"], model, state, port)
                                 if new:
                                     model = new
                                     if runtime and ui.fixed:
@@ -1582,7 +1633,7 @@ def talk_to(port, model, out=None, why=None, home=None, ctx=None, models=None, c
                             else:
                                 return ("switch", m["target"], [x for x in talk[len(first):]])
                 elif switch and not target.lower() in {x["target"].lower() for x in models() if x["download"]}:
-                    new = switch_here(ui, switch, target, model, state)
+                    new = switch_here(ui, switch, target, model, state, port)
                     if new:
                         model = new
                         if runtime and ui.fixed:
@@ -1636,8 +1687,8 @@ def talk_to(port, model, out=None, why=None, home=None, ctx=None, models=None, c
                     state.log.close()
                 state.log = agent_tools.Transcript(home, model)
                 state.used = 0
-                ui.header(model, len(runtime.tools) if runtime else 0, None, ctx)
-                ui.set_info(model, 0, ctx)
+                ui.header(model, len(runtime.tools) if runtime else 0, None, state.ctx)
+                ui.set_info(model, 0, state.ctx)
                 ui.bar()
                 ui.note("New conversation.")
             elif text.startswith("/") and " " not in text and "/" not in text[1:]:
@@ -1646,6 +1697,9 @@ def talk_to(port, model, out=None, why=None, home=None, ctx=None, models=None, c
                 if getattr(ui, "title", None):
                     ui.title.name(text)
                     ui.title.working(True)
+                if getattr(ui, "ready", None) is not None and not ui.ready.is_set():
+                    ui.placeholder = None   # the message itself reads the instructions: no warm-up note beside it
+                    ui.ready.set()
                 trim_old_results(talk, ui, state)
                 mark = len(talk)
                 state.rewind.begin(mark, text)

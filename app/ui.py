@@ -700,21 +700,21 @@ class Ui:
                 self.bar(self.typing)
                 if ed and self.typing:
                     ed.draw(True)
-                return
-            with self.lock:
-                out = ESC + "?1049l"   # the chat's screen back, the cursor at the conversation's place
-                if self.typing:   # the place saved again, the cursor back in the box
-                    ed2 = getattr(self, "editor", None)
-                    col = ed2.row(self.W - 2)[1] if ed2 else 5
-                    out += "\x1b7" + ESC + f"{self.H - self.BAR + 2};{min(col, self.W - 1)}H"
-                self.out.write(out + ESC + "?25h")
-                self.out.flush()
-                title, self.panel = self.panel, None
-            if ed:
-                ed.paused = False
-            self.write(self.c(GREY, f"  \u23bf {title} closed") + "\n")
-            if self.fixed:
-                self.bar(self.typing)
+            else:   # the plain layout (no `return` in finally: it would hide an error)
+                with self.lock:
+                    out = ESC + "?1049l"   # the chat's screen back, the cursor at the conversation's place
+                    if self.typing:   # the place saved again, the cursor back in the box
+                        ed2 = getattr(self, "editor", None)
+                        col = ed2.row(self.W - 2)[1] if ed2 else 5
+                        out += "\x1b7" + ESC + f"{self.H - self.BAR + 2};{min(col, self.W - 1)}H"
+                    self.out.write(out + ESC + "?25h")
+                    self.out.flush()
+                    title, self.panel = self.panel, None
+                if ed:
+                    ed.paused = False
+                self.write(self.c(GREY, f"  \u23bf {title} closed") + "\n")
+                if self.fixed:
+                    self.bar(self.typing)
 
     def panel_clear(self):
         """A menu drawn again from its top (/permissions after each switch): the dialog starts empty."""
