@@ -102,6 +102,10 @@ validation; no Swiftlet source code is copied.
 - `build/cudart64_12.dll`: the NVIDIA CUDA runtime, unchanged, redistributed under the NVIDIA CUDA Toolkit End User
   License Agreement. Copyright (c) NVIDIA Corporation.
 - `build/qwen36.exe` contains parts of the mingw-w64 and GCC runtime libraries (GCC Runtime Library Exception).
+- `js/node_modules/`: the slide writer's libraries, unchanged, each with its license file in its folder: PptxGenJS 3.12.0
+  (MIT, Copyright (c) Brent Ely), JSZip 3.10.2 (MIT, one of its two licenses), pako 1.0.11 (MIT and Zlib), image-size
+  1.2.1, lie, immediate, queue, readable-stream, safe-buffer, string_decoder, core-util-is, isarray, process-nextick-args,
+  setimmediate, util-deprecate (MIT), inherits and https (ISC).
 
 ## Geist font (website only)
 

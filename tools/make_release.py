@@ -65,6 +65,11 @@ def main():
     for name in FILES:
         (stage / name).parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(ROOT / name, stage / name)
+    # the slide writer (the create tool's pptx): exec-core finds js/ beside build/; PptxGenJS as npm installed it
+    js = ROOT / "exec-core" / "js"
+    if not (js / "node_modules" / "pptxgenjs").is_dir():
+        sys.exit(f"{js}: PptxGenJS is missing: run npm install --omit=dev there (slides need it)")
+    shutil.copytree(js, stage / "js", ignore=shutil.ignore_patterns("@types", "undici-types"))
     (stage / "build").mkdir()
     for f in (engine, dll, runtime[0], args.tools):
         shutil.copy2(f, stage / "build" / f.name)
