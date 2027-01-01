@@ -42,15 +42,15 @@
     if (box.showModal && !box.open) box.showModal();
   }
   all(".js-download").forEach(function (a) {
-    a.addEventListener("click", function () { if (a.getAttribute("href").charAt(0) === "#") return; thanks("Your download is starting", "Unpack the zip, open a terminal in that folder, and run:", ".\\sparecore chat qwen3.6"); });
+    a.addEventListener("click", function () { if (a.getAttribute("href").charAt(0) === "#") return; thanks("Your download is starting", "Unpack the zip, open a terminal in that folder, and run:", ".\\sparecore"); });
   });
   all(".js-copy").forEach(function (b) {
     var label = b.textContent;
     b.addEventListener("click", function () {
       var code = one("code", b.parentElement), text = b.getAttribute("data-copy") || code.textContent;
       var pick = b.closest("[data-next]");
-      var next = pick ? pick.getAttribute("data-next") : "Paste it into PowerShell. When it has finished, open a new terminal and run:";
-      function done() { b.textContent = "Copied"; setTimeout(function () { b.textContent = label; }, 2000); thanks("Copied", next, "sparecore chat qwen3.6"); }
+      var next = pick ? pick.getAttribute("data-next") : "Paste it into PowerShell. It sets itself up and opens the coding agent. Later, open a terminal and run:";
+      function done() { b.textContent = "Copied"; setTimeout(function () { b.textContent = label; }, 2000); thanks("Copied", next, "sparecore"); }
       function select() { var c = code || one("code", b.closest(".pick")); getSelection().selectAllChildren(c); b.textContent = "Ctrl+C"; setTimeout(function () { b.textContent = label; }, 3000); }
       if (navigator.clipboard) navigator.clipboard.writeText(text).then(done, select); else select();
     });

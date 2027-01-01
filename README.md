@@ -9,6 +9,7 @@
 <p align="center">
   <a href="https://github.com/AvichalKhanna/sparecore/releases/latest"><img src="https://img.shields.io/github/v/release/AvichalKhanna/sparecore?label=download&color=22a06b" alt="Download"></a>
   <a href="https://avichalkhanna.github.io/sparecore/"><img src="https://img.shields.io/badge/website-visit-22a06b" alt="Website"></a>
+  <a href="https://www.youtube.com/@SpareCore-Dev"><img src="https://img.shields.io/badge/YouTube-SpareCore--Dev-red?logo=youtube" alt="YouTube"></a>
   <a href="LICENSE"><img src="https://img.shields.io/github/license/AvichalKhanna/sparecore?color=555" alt="Apache 2.0 license"></a>
   <a href="https://github.com/AvichalKhanna/sparecore/stargazers"><img src="https://img.shields.io/github/stars/AvichalKhanna/sparecore" alt="GitHub stars"></a>
 </p>
@@ -285,6 +286,8 @@ On Windows, run `uninstall.ps1` in its folder, `%LOCALAPPDATA%\Programs\SpareCor
 On Linux, run `rm -rf ~/.sparecore ~/.local/bin/sparecore`. Your models stay in `~/.local/share/SpareCore Engine`.
 
 </details>
+
+Videos and updates: [youtube.com/@SpareCore-Dev](https://www.youtube.com/@SpareCore-Dev).
 
 Something else? [Ask or report a problem](https://github.com/AvichalKhanna/sparecore/issues). You can also [build it yourself](docs/building.md).
 

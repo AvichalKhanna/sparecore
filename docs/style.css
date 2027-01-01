@@ -95,3 +95,18 @@ section:focus { outline: none; }
   .why { margin-top: 40px; } .why { row-gap: 34px; } .faq { margin-top: 20px; } summary { padding: 17px 0; font-size: 18px; }
 }
 @media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto; } .cue svg { animation: none; } .rise { opacity: 1; transform: none; transition: none; } }
+
+/* 0.1.28: news line, Mac coming soon, prompt and context bars */
+.news { display: inline-flex; gap: 10px; align-items: center; margin-bottom: 22px; padding: 7px 16px; border: 1px solid var(--line); border-radius: 999px; color: var(--text); font-size: 15px; background: var(--veil); }
+.news b { color: var(--green); font-weight: 600; } .news span { color: var(--ink); } .news:hover { text-decoration: none; border-color: var(--edge); }
+.soon-date { margin: 6px 0 10px; font-size: 26px; font-weight: 600; color: var(--ink); letter-spacing: -.02em; }
+.bars { margin-top: 34px; max-width: 760px; }
+.bar-t { margin: 26px 0 10px; font-weight: 600; color: var(--ink); font-size: 16px; } .bar-t span { font-weight: 400; color: var(--text); font-size: 14px; margin-left: 8px; }
+.bar { display: grid; grid-template-columns: 110px 1fr; align-items: center; gap: 14px; margin: 8px 0; position: relative; }
+.bar b { font-weight: 400; color: var(--text); text-align: right; font-size: 15px; } .bar.ours b { font-weight: 700; color: var(--ink); }
+.bar i { display: block; height: 30px; width: var(--w); border-radius: 0 7px 7px 0; background: var(--edge); }
+.bar.ours i { background: var(--green); }
+.bar em { grid-column: 2; grid-row: 1; font-style: normal; padding-left: calc(var(--w) * .82 + 12px); font-size: 17px; line-height: 30px; color: var(--ink); }
+.bar i { grid-column: 2; grid-row: 1; width: calc(var(--w) * .82); }
+.bar.ours em { font-weight: 700; }
+.note { margin-top: 22px; font-size: 14px; color: var(--text); }
