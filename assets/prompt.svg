@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 764 354" width="764" height="354" role="img" aria-label="Seconds to read a long prompt. Qwen3.6-35B, 4,372 tokens: llama.cpp 76.0, SpareCore 19.9. Qwen3-4B, 4,068 tokens: llama.cpp 32.5, SpareCore 12.2">
+<rect x=".5" y=".5" width="763" height="353" rx="14" fill="#ffffff" stroke="#e4e4e9"/>
+<g transform="translate(12 12)">
+<text x="8" y="24" font-family="Segoe UI,system-ui,-apple-system,Helvetica,Arial,sans-serif" font-size="18" font-weight="600" fill="#1d1d1f">Reading a long prompt on a 4 GB GTX 1650</text>
+<text x="8" y="48" font-family="Segoe UI,system-ui,-apple-system,Helvetica,Arial,sans-serif" font-size="14" font-weight="400" fill="#55555c">Seconds before the answer starts, lower is better</text>
+<text x="8" y="82" font-family="Segoe UI,system-ui,-apple-system,Helvetica,Arial,sans-serif" font-size="14" font-weight="600" fill="#55555c">Qwen3.6-35B-A3B, 4,372-token prompt</text>
+<path d="M123.5 90v76" stroke="#55555c" stroke-opacity=".5"/>
+<text x="112" y="116" text-anchor="end" font-family="Segoe UI,system-ui,-apple-system,Helvetica,Arial,sans-serif" font-size="16" font-weight="400" fill="#1d1d1f">llama.cpp</text>
+<path d="M124 96h480.0a4 4 0 0 1 4 4v20a4 4 0 0 1 -4 4h-480.0z" fill="#b8bfc7"/>
+<text x="618.0" y="117" font-family="Segoe UI,system-ui,-apple-system,Helvetica,Arial,sans-serif" font-size="18" font-weight="400" fill="#1d1d1f">76.0 s</text>
+<text x="112" y="152" text-anchor="end" font-family="Segoe UI,system-ui,-apple-system,Helvetica,Arial,sans-serif" font-size="16" font-weight="700" fill="#1d1d1f">SpareCore</text>
+<path d="M124 132h125.7a4 4 0 0 1 4 4v20a4 4 0 0 1 -4 4h-125.7z" fill="#22a06b"/>
+<text x="263.7" y="153" font-family="Segoe UI,system-ui,-apple-system,Helvetica,Arial,sans-serif" font-size="18" font-weight="700" fill="#1d1d1f">19.9 s</text>
+<text x="8" y="202" font-family="Segoe UI,system-ui,-apple-system,Helvetica,Arial,sans-serif" font-size="14" font-weight="600" fill="#55555c">Qwen3-4B, 4,068-token prompt</text>
+<path d="M123.5 210v76" stroke="#55555c" stroke-opacity=".5"/>
+<text x="112" y="236" text-anchor="end" font-family="Segoe UI,system-ui,-apple-system,Helvetica,Arial,sans-serif" font-size="16" font-weight="400" fill="#1d1d1f">llama.cpp</text>
+<path d="M124 216h205.3a4 4 0 0 1 4 4v20a4 4 0 0 1 -4 4h-205.3z" fill="#b8bfc7"/>
+<text x="343.3" y="237" font-family="Segoe UI,system-ui,-apple-system,Helvetica,Arial,sans-serif" font-size="18" font-weight="400" fill="#1d1d1f">32.5 s</text>
+<text x="112" y="272" text-anchor="end" font-family="Segoe UI,system-ui,-apple-system,Helvetica,Arial,sans-serif" font-size="16" font-weight="700" fill="#1d1d1f">SpareCore</text>
+<path d="M124 252h77.1a4 4 0 0 1 4 4v20a4 4 0 0 1 -4 4h-77.1z" fill="#22a06b"/>
+<text x="215.1" y="273" font-family="Segoe UI,system-ui,-apple-system,Helvetica,Arial,sans-serif" font-size="18" font-weight="700" fill="#1d1d1f">12.2 s</text>
+<text x="8" y="318" font-family="Segoe UI,system-ui,-apple-system,Helvetica,Arial,sans-serif" font-size="13" fill="#55555c">llama.cpp at its best setting (-b 4096 -ub 4096). SpareCore 0.1.28. Cold start, no saved prompt.</text>
+</g>
+</svg>

@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 764 234" width="764" height="234" role="img" aria-label="Context memory at 8,900 tokens on Qwen3-Coder-30B: llama.cpp default 875 MB (computed), SpareCore 296 MB (measured)">
+<rect x=".5" y=".5" width="763" height="233" rx="14" fill="#ffffff" stroke="#e4e4e9"/>
+<g transform="translate(12 12)">
+<text x="8" y="24" font-family="Segoe UI,system-ui,-apple-system,Helvetica,Arial,sans-serif" font-size="18" font-weight="600" fill="#1d1d1f">Context memory at 8,900 tokens, Qwen3-Coder-30B</text>
+<text x="8" y="48" font-family="Segoe UI,system-ui,-apple-system,Helvetica,Arial,sans-serif" font-size="14" font-weight="400" fill="#55555c">Graphics memory the conversation takes, lower is better</text>
+<text x="8" y="82" font-family="Segoe UI,system-ui,-apple-system,Helvetica,Arial,sans-serif" font-size="14" font-weight="600" fill="#55555c">KV cache at 8,900 tokens</text>
+<path d="M123.5 90v76" stroke="#55555c" stroke-opacity=".5"/>
+<text x="112" y="116" text-anchor="end" font-family="Segoe UI,system-ui,-apple-system,Helvetica,Arial,sans-serif" font-size="16" font-weight="400" fill="#1d1d1f">llama.cpp</text>
+<path d="M124 96h480.0a4 4 0 0 1 4 4v20a4 4 0 0 1 -4 4h-480.0z" fill="#b8bfc7"/>
+<text x="618.0" y="117" font-family="Segoe UI,system-ui,-apple-system,Helvetica,Arial,sans-serif" font-size="18" font-weight="400" fill="#1d1d1f">875 MB</text>
+<text x="112" y="152" text-anchor="end" font-family="Segoe UI,system-ui,-apple-system,Helvetica,Arial,sans-serif" font-size="16" font-weight="700" fill="#1d1d1f">SpareCore</text>
+<path d="M124 132h162.4a4 4 0 0 1 4 4v20a4 4 0 0 1 -4 4h-162.4z" fill="#22a06b"/>
+<text x="300.4" y="153" font-family="Segoe UI,system-ui,-apple-system,Helvetica,Arial,sans-serif" font-size="18" font-weight="700" fill="#1d1d1f">296 MB</text>
+<text x="8" y="198" font-family="Segoe UI,system-ui,-apple-system,Helvetica,Arial,sans-serif" font-size="13" fill="#55555c">llama.cpp: its default 16-bit cache, computed from the model (96 KiB a token). SpareCore 0.1.28: measured.</text>
+</g>
+</svg>
