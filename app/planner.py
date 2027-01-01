@@ -172,6 +172,13 @@ def make_plan(facts, snap, use_gpu=True, backends=("cuda",), igpu=False, ctx=Non
     env["COLI_KV_SLOTS"] = str(multi)
     if multi > 1:
         env.update(COLI_CUDA_CHAIN_ROWS="256", SC_CONV_SPARE_MB="160")
+    elif moe and vram and facts["arch"] == "qwen35moe" and "COLI_VULKAN" not in env:
+        # Qwen3.6 (ten attention layers, a small KV cache) on an NVIDIA card: each prompt chunk streams every used expert
+        # from the disk once, so fewer, larger chunks read less. Measured 1 January 2027 on a 4 GB GTX 1650, Qwen3.6-35B-A3B
+        # UD-Q2_K_XL: the harness's 4372-token prompt 24.5 / 26.6 s at 2048 rows a chunk, 20.1 / 19.8 s at 3072; a
+        # 7492-token one 36.3 s against 32.5. Not for qwen3moe: Qwen3-Coder-30B at 3072 ran out of memory for its KV
+        # cache on the second request; 4608 rows ran out of device memory on Qwen3.6 too
+        env["COLI_CUDA_CHAIN_ROWS"] = "3072"
     # one conversation whose float16 KV cache at the context does not fit beside the weights: the cache as int8 on the
     # card (the paged KV, every position read: MINE_QUEST_TOK = the context, so no position is skipped), prompts in
     # 256-row chunks and no prompt store. Measured 1 January 2027, Qwen3-4B Q4_K_M on a 4 GB GTX 1650 under Windows:
