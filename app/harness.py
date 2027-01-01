@@ -382,8 +382,7 @@ def reply(port, model, talk, ui, state, tools=None, calls=None):
                     return f"Squeezing to continue: the model is writing a summary of older messages ({n} tokens so far)"
                 if fresh <= 1200:
                     return None
-                left = max(0, fresh / rate - (time.monotonic() - t_read))
-                return f"{what}: about {fresh / 1000:.1f}k tokens, " + (f"about {left:.0f}s left" if left > 1 else "taking longer than expected")
+                return f"{what}: about {fresh / 1000:.1f}k tokens"   # a time guessed from earlier replies was often far off
 
             first_label = label(None)
             if first_label:
@@ -1101,6 +1100,47 @@ def turn(port, model, talk, ui, state, runtime, allowed):
     return True
 
 
+def model_file(ui, text):
+    """A path the user typed or pasted (quotes allowed, a folder or a GGUF file) as the model file to start, or None
+    after saying why not. A folder with several models asks which one."""
+    text = text.strip().strip('"').strip("'").strip()
+    if not text:
+        return None
+    p = Path(os.path.expandvars(os.path.expanduser(text)))
+    if p.is_dir():
+        files = sorted(x for x in p.rglob("*.gguf") if "mmproj" not in x.name.lower() and ".part" not in x.name.lower()
+                       and not re.search(r"-0000[2-9]-of-|-000[1-9]\d-of-", x.name) and x.stat().st_size > 100 << 20)
+        if not files:
+            ui.note(f"No GGUF model files in {p}", look.YELLOW)
+            return None
+        if len(files) == 1:
+            return files[0]
+        k = look.choose(ui, [f"{x.name}  ({x.stat().st_size / 2**30:.1f} GB)" for x in files[:30]] + ["Cancel"], esc=min(30, len(files)))
+        return files[k] if k < min(30, len(files)) else None
+    if not p.is_file():
+        ui.note(f"Cannot find {p}. Check the path (in File Explorer: right-click the file, Copy as path).", look.YELLOW)
+        return None
+    if p.suffix.lower() != ".gguf":
+        ui.note(f"{p.name} is not a GGUF model file (.gguf).", look.YELLOW)
+        return None
+    return p
+
+
+def ask_line(ui, question):
+    """One typed line inside a dialog (the chat's key reader paused meanwhile); "" on Esc or Ctrl+C."""
+    ui.write("\n  " + ui.c(look.BOLD, question) + ui.c(look.GREY, "  (Enter alone to cancel)") + "\n")
+    ed = getattr(ui, "editor", None)
+    if ed:
+        ed.paused = True
+    try:
+        return input("  " + look.ARROW + " ")
+    except (EOFError, KeyboardInterrupt):
+        return ""
+    finally:
+        if ed:
+            ed.paused = False
+
+
 def switch_here(ui, switch, target, model, state):
     """The model changed with the chat's screen kept: a spinner while the engine restarts. Returns the new model's
     id, or None when it did not start (the one before runs again)."""
@@ -1415,15 +1455,18 @@ def talk_to(port, model, out=None, why=None, home=None, ctx=None, models=None, c
             # NAME downloads in the background, /models list shows the overview; /model stays as its old name
             if text == "/models" or text.startswith("/models "):
                 arg = text[7:].strip()
-                first = arg.split()[0].lower() if arg else ""
-                if first == "list":
+                word = arg.split()[0].lower() if arg else ""   # not `first`: that is the system prompt
+                if word == "list":
                     text = "/models"
-                elif first not in ("get", "download", "pull"):
+                elif word not in ("get", "download", "pull"):
                     text = ("/model " + arg).strip()
             if info(text):
                 continue
             if text in ("/clear", "/new") and getattr(ui, "title", None):
                 ui.title.reset()   # a new topic: named by its first message
+            if text in ("/clear", "/new"):
+                ui.T = look.Transcript()   # the screen emptied, its scroll-back too (the saved transcript keeps it all)
+                ui.scroll = 0
             if text == "/clear":
                 # the screen and the model's context emptied; the transcript goes on, so recall still finds it
                 talk = list(first)
@@ -1479,7 +1522,12 @@ def talk_to(port, model, out=None, why=None, home=None, ctx=None, models=None, c
                     state.usage.reset_context()
                     ui.note("Conversation rewound to before that message.")
             elif text == "/model" or text.startswith("/model "):
-                target = text[6:].strip()
+                target = text[6:].strip().strip('"').strip("'").strip()
+                if target and (os.sep in target or "/" in target or target.lower().endswith(".gguf")):
+                    f = model_file(ui, target)   # a typed path: checked here, a folder asks which model
+                    if f is None:
+                        continue
+                    target = str(f)
                 if models is None:
                     ui.note("This model was started outside this chat (sparecore run), so the chat cannot switch it. "
                             "Start it with sparecore harness MODEL to switch from here.", look.YELLOW)
@@ -1498,11 +1546,18 @@ def talk_to(port, model, out=None, why=None, home=None, ctx=None, models=None, c
                             ui.write("\n  " + ui.c(look.BOLD, "Switch model") + ui.c(look.GREY, "  (the conversation carries over; the model restarts)") + "\n")
                         if not opts:
                             ui.note("No models found on this PC, and the catalogue is empty.")
+                            f = model_file(ui, ask_line(ui, "Path of a .gguf model file, or of its folder:"))
+                            if f:
+                                m = {"target": str(f), "download": False, "running": False, "label": f.name}
                         else:
                             if get:
                                 ui.write(ui.c(look.GREY, f"  {len(here)} on this PC, {len(get)} to download") + "\n")
-                            k = look.choose(ui, opts + ["Cancel"], esc=len(opts))
-                            if k < len(opts):
+                            k = look.choose(ui, opts + ["Enter the path of a model file (.gguf)...", "Cancel"], esc=len(opts) + 1)
+                            if k == len(opts):
+                                f = model_file(ui, ask_line(ui, "Path of the .gguf file, or of its folder:"))
+                                if f:
+                                    m = {"target": str(f), "download": False, "running": False, "label": f.name}
+                            elif k < len(opts):
                                 m = keys[k]
                                 if m["download"] and not m["running"]:
                                     ui.write("  " + ui.c(look.YELLOW, f"Download {m['target']} ({m['size'] / 2**30:.1f} GB) and switch to it?")
@@ -1581,7 +1636,10 @@ def talk_to(port, model, out=None, why=None, home=None, ctx=None, models=None, c
                     state.log.close()
                 state.log = agent_tools.Transcript(home, model)
                 state.used = 0
-                ui.note("(new conversation)")
+                ui.header(model, len(runtime.tools) if runtime else 0, None, ctx)
+                ui.set_info(model, 0, ctx)
+                ui.bar()
+                ui.note("New conversation.")
             elif text.startswith("/") and " " not in text and "/" not in text[1:]:
                 info("/help")   # an unknown command: the list
             elif text:

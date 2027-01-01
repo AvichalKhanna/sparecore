@@ -250,9 +250,17 @@ SKIP_DIRS = {"node_modules", ".git", "windows", "program files", "program files 
              "library", "site-packages", "__pycache__", ".venv", "venv", "system volume information", "proc", "sys"}
 
 
+def remember_model_place(path):
+    """A model the user pointed at by its path: its folder is searched from now on, so it is listed in /models."""
+    folder = str(Path(path).resolve().parent)
+    have = config().get("model_places") or []
+    if folder.lower() not in {x.lower() for x in have}:
+        set_config(model_places=(have + [folder])[-20:])
+
+
 def model_places():
     h = Path.home()
-    places = [models_dir(), h / ".lmstudio" / "models", h / ".cache" / "lm-studio" / "models",
+    places = [Path(x) for x in (config().get("model_places") or [])] + [models_dir(), h / ".lmstudio" / "models", h / ".cache" / "lm-studio" / "models",
               h / ".cache" / "huggingface" / "hub", h / "jan" / "models", h / "models", h / "Models", h / "Downloads",
               h / "Desktop", h / "Documents", h / "AI", h / "llm", h / "LLM"]
     local = os.environ.get("LOCALAPPDATA")
@@ -887,6 +895,11 @@ def chat_once(args, carry=None, mod=chat):
                         if server.poll() is not None:
                             raise Stop(f"it stopped while starting. The end of {log}:\n{log_tail(log)}")
                         time.sleep(0.5)
+                    if Path(target).suffix.lower() == ".gguf" and Path(target).is_file():
+                        try:
+                            remember_model_place(target)
+                        except OSError:
+                            pass   # listed next time or not, the model runs
                     return new, said
                 except Stop as error:
                     args.model = before
