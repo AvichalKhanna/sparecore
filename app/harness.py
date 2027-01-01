@@ -1488,25 +1488,35 @@ def talk_to(port, model, out=None, why=None, home=None, ctx=None, models=None, c
                     here = [m for m in found if not m["download"]]
                     get = [m for m in found if m["download"]]
                     opts, keys = [], []
-                    if here:
-                        ui.write("\n  " + ui.c(look.BOLD, "Switch model") + ui.c(look.GREY, "  (the conversation carries over; the model restarts)") + "\n")
                     for m in here + get:
                         opts.append(m["label"])
                         keys.append(m)
-                    if not opts:
-                        ui.note("No models found on this PC, and the catalogue is empty.")
-                    else:
-                        if get:
-                            ui.write(ui.c(look.GREY, f"  {len(here)} on this PC, {len(get)} to download") + "\n")
-                        k = look.choose(ui, opts + ["Cancel"], esc=len(opts))
-                        if k < len(opts):
-                            m = keys[k]
+                    m, go = None, False
+                    opened = ui.panel_open("/models")   # full screen: the picker in a dialog over the chat
+                    try:
+                        if here:
+                            ui.write("\n  " + ui.c(look.BOLD, "Switch model") + ui.c(look.GREY, "  (the conversation carries over; the model restarts)") + "\n")
+                        if not opts:
+                            ui.note("No models found on this PC, and the catalogue is empty.")
+                        else:
+                            if get:
+                                ui.write(ui.c(look.GREY, f"  {len(here)} on this PC, {len(get)} to download") + "\n")
+                            k = look.choose(ui, opts + ["Cancel"], esc=len(opts))
+                            if k < len(opts):
+                                m = keys[k]
+                                if m["download"] and not m["running"]:
+                                    ui.write("  " + ui.c(look.YELLOW, f"Download {m['target']} ({m['size'] / 2**30:.1f} GB) and switch to it?")
+                                             + ui.c(look.GREY, " It needs about twice that on the disk while it is prepared.") + "\n")
+                                    go = look.choose(ui, ["Yes, download it", "No"], esc=1) == 0
+                    finally:
+                        if opened:
+                            ui.panel_dirty = False   # a choice was made: back to the chat at once
+                            ui.panel_close()
+                    if m is not None:
                             if m["running"]:
                                 ui.note("That model is already running.")
                             elif m["download"]:
-                                ui.write("  " + ui.c(look.YELLOW, f"Download {m['target']} ({m['size'] / 2**30:.1f} GB) and switch to it?")
-                                         + ui.c(look.GREY, " It needs about twice that on the disk while it is prepared.") + "\n")
-                                if look.choose(ui, ["Yes, download it", "No"], esc=1) == 0:
+                                if go:
                                     return ("switch", m["target"], [x for x in talk[len(first):]])
                             elif switch:
                                 new = switch_here(ui, switch, m["target"], model, state)
@@ -1556,7 +1566,12 @@ def talk_to(port, model, out=None, why=None, home=None, ctx=None, models=None, c
                     first = first[:1] + notes
                     ui.note(f"{commands.NOTES} will be read at the start of every chat in this folder.")
             elif text == "/config":
-                commands.config(ui, home)
+                opened = ui.panel_open("/config")   # a dialog over the chat; the menu redrawn in place
+                try:
+                    commands.config(ui, home)
+                finally:
+                    if opened:
+                        ui.panel_close()
             elif text == "/report":
                 commands.report(ui, home, model, state, talk, (Path(home) / "engine.log") if home else None)
             elif text == "/new":

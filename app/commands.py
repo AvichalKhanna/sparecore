@@ -544,7 +544,10 @@ def config(ui, home):
             saved = json.loads(p.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             pass
+    at = 0
     while True:
+        if hasattr(ui, "panel_clear"):
+            ui.panel_clear()   # in a dialog: the menu drawn again in place after each change
         def now(var, values):
             return os.environ.get(var, values[0])
         def show(var, values):
@@ -557,9 +560,10 @@ def config(ui, home):
             return v
         opts = [f"{name:30} {show(var, vals):5} {ui.c(look.GREY, what)}" for name, var, vals, what in SETTINGS]
         ui.write("\n  " + ui.c(look.BOLD, "Settings") + ui.c(look.GREY, "  (Enter changes one; saved for later chats)") + "\n")
-        k = look.choose(ui, opts + ["Done"], esc=len(opts))
+        k = look.choose(ui, opts + ["Done"], esc=len(opts), start=at)
         if k >= len(opts):
             return
+        at = k   # the pointer stays on the row just changed
         name, var, vals, _ = SETTINGS[k]
         cur = now(var, vals)
         nxt = vals[(vals.index(cur) + 1) % len(vals)] if cur in vals else vals[0]
@@ -578,6 +582,7 @@ def permissions(ui, runtime, allowed):
         ui.note("tools are off")
         return
     asks = sorted(runtime.ask)
+    at = 0
     while True:
         if hasattr(ui, "panel_clear"):
             ui.panel_clear()   # in a dialog: the menu drawn fresh after each switch
@@ -587,9 +592,10 @@ def permissions(ui, runtime, allowed):
         opts = [top] + [f"{look.TOOL_NAMES.get(n, n):16} " + (ui.c(look.GREEN, "allowed for this chat") if n in allowed else ui.c(look.GREY, "asks first"))
                         for n in asks]
         ui.write("\n  " + ui.c(look.BOLD, "Permissions") + ui.c(look.GREY, "  (Enter switches one; the rest of the tools only read, and run at once)") + "\n")
-        k = look.choose(ui, opts + ["Done"], esc=len(opts))
+        k = look.choose(ui, opts + ["Done"], esc=len(opts), start=at)
         if k >= len(opts):
             return
+        at = k
         if k == 0:
             if every:
                 allowed.difference_update(set(asks) | look.WEB_GROUP)

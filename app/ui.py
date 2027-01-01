@@ -675,7 +675,7 @@ class Ui:
                         break
                     if k in ("up", "down"):   # a dialog longer than the window: the arrows (and the wheel) scroll it
                         with self.lock:
-                            most = max(0, self.pbuf.rows_total(max(20, self.W - 4)) - (1 if self.pbuf.lines[-1] == "" else 0) - self._dialog_rows())
+                            most = max(0, self.pbuf.rows_total(self._dlg_geom()[4]) - (1 if self.pbuf.lines[-1] == "" else 0) - self._dialog_rows())
                             self.pscroll = min(most, max(0, self.pscroll + (1 if k == "up" else -1) * 3))
                             self.out.write(self._dialog())
                             self.out.flush()
@@ -721,39 +721,53 @@ class Ui:
         if self.panel and self.alt:
             with self.lock:
                 self.pbuf, self.pscroll = Transcript(), 0
+        elif self.panel:   # the plain layout's own screen: wiped, its title line drawn again
+            with self.lock:
+                w = max(40, self.W or self.width())
+                head = f" {self.panel} "
+                self.out.write(ESC + "2J" + ESC + "H" + self.c(BRAND, "\u256d\u2500") + self.c(BOLD, head)
+                               + self.c(BRAND, "\u2500" * max(0, w - len(head) - 4) + "\u256e") + "\n")
+                self.out.flush()
+
+    def _dlg_geom(self):
+        """The dialog's box, centred over the chat like Claude Code's: 90% of the window each way.
+        Returns (left, top, box width, box height, inner width, content rows), 1-based screen positions."""
+        H, W = self.H, max(40, self.W)
+        bw = max(40, min(W - 2, int(W * 0.9)))
+        bh = max(8, min(H - 1, int(H * 0.9)))
+        return (W - bw) // 2 + 1, (H - bh) // 2 + 1, bw, bh, bw - 4, bh - 2
 
     def _dialog_rows(self):
-        """The dialog's content rows: as many as its text needs, at least 3, at most the window less 6 rows."""
-        total = self.pbuf.rows_total(max(20, self.W - 4)) - (1 if self.pbuf.lines[-1] == "" else 0)   # not the empty row after the last newline
-        return max(3, min(total, self.H - 6))
+        """The dialog's content rows: fixed, 90% of the window less its two borders."""
+        return self._dlg_geom()[5]
 
     def _dialog(self):
-        """Full screen: the conversation's end in the rows above, and the command's dialog box over the bottom of the
-        window (where the typing box was): its title in the border, its text inside, the keys in the bottom border.
+        """Full screen: the conversation stays behind, dimmed, and the command's dialog box sits over it, centred and
+        covering 90% of the window: its title in the top border, its text inside, the keys in the bottom border.
         Returns the text to write (the caller holds the lock)."""
         H, w = self.H, max(40, self.W)
-        iw = w - 4
-        ch = self._dialog_rows()
-        top = H - (ch + 2) + 1   # the dialog's first row
-        rows, total, _, _ = self.T.tail(w, top - 1, self.scroll)
-        first = 1 + (top - 1 - len(rows)) if total > top - 1 else 1
+        left, top, bw, bh, iw, ch = self._dlg_geom()
+        rows, total, _, _ = self.T.tail(w, H, self.scroll)
+        first = 1 + (H - len(rows)) if total > H else 1
         out = ESC + "?25l" + ESC + "r"
-        for k in range(top - 1):
+        for k in range(H):   # the chat behind, dimmed
             out += ESC + f"{k + 1};1H" + ESC + "2K"
             j = k - (first - 1)
             if 0 <= j < len(rows):
-                out += rows[j] + ESC + "0m"
+                out += ESC + "2m" + _ANSI.sub("", rows[j]) + ESC + "0m"
+        col = ESC + f"{{}};{left}H"
         head = f" {self.panel} "
-        out += ESC + f"{top};1H" + ESC + "2K" + self.c(BRAND, "\u256d\u2500") + self.c(BOLD, head) + self.c(BRAND, "\u2500" * max(0, w - 3 - len(head)) + "\u256e")
+        out += col.format(top) + self.c(BRAND, "\u256d\u2500") + self.c(BOLD, head) + self.c(BRAND, "\u2500" * max(0, bw - 3 - len(head)) + "\u256e")
         trail = 1 if self.pbuf.lines[-1] == "" else 0
         body, btotal, _, _ = self.pbuf.tail(iw, ch, self.pscroll + trail)
         btotal -= trail
-        body = body + [""] * (ch - len(body))
+        body = body[:ch] + [""] * (ch - len(body[:ch]))
         for k, r in enumerate(body):
+            r = clip(r, iw)
             pad = max(0, iw - vis(r))
-            out += ESC + f"{top + 1 + k};1H" + ESC + "2K" + self.c(BRAND, "\u2502") + " " + r + ESC + "0m" + " " * pad + " " + self.c(BRAND, "\u2502")
+            out += col.format(top + 1 + k) + self.c(BRAND, "\u2502") + " " + r + ESC + "0m" + " " * pad + " " + self.c(BRAND, "\u2502")
         keys = " Esc closes " + ("\u00b7 \u2191\u2193 scroll " if btotal > ch else "") if getattr(self, "pwait", False) else ""
-        out += ESC + f"{H};1H" + ESC + "2K" + self.c(BRAND, "\u2570") + self.c(GREY, keys) + self.c(BRAND, "\u2500" * max(0, w - 2 - len(keys)) + "\u256f")
+        out += col.format(top + bh - 1) + self.c(BRAND, "\u2570") + self.c(GREY, keys) + self.c(BRAND, "\u2500" * max(0, bw - 2 - len(keys)) + "\u256f")
         return out
 
     @guarded
@@ -1873,13 +1887,13 @@ def _read_key():
         termios.tcsetattr(fd, termios.TCSADRAIN, old)
 
 
-def choose(ui, options, esc=None):
-    """The index chosen with the arrows and Enter, a number key, or Esc (esc: its index)."""
+def choose(ui, options, esc=None, start=0):
+    """The index chosen with the arrows and Enter, a number key, or Esc (esc: its index); the pointer starts on start."""
     ed = getattr(ui, "editor", None)
     if ed:
         ed.paused = True
     try:
-        return _choose(ui, options, esc)
+        return _choose(ui, options, esc, start)
     finally:
         if getattr(ui, "panel", None):
             ui.panel_dirty = False   # the menu was answered: the panel closes without another key
@@ -1887,7 +1901,7 @@ def choose(ui, options, esc=None):
             ed.paused = False
 
 
-def _choose(ui, options, esc=None):
+def _choose(ui, options, esc=None, start=0):
     if not (ui.live and ui.color) or not sys.stdin.isatty():
         for i, o in enumerate(options):
             ui.write(f"    {i + 1}. {o}\n")
@@ -1902,7 +1916,7 @@ def _choose(ui, options, esc=None):
                 return 0
             if c.lower() in ("n", "no", "") and esc is not None:
                 return esc
-    at = 0
+    at = start if 0 <= start < len(options) else 0
 
     def draw(first):
         if not first:
@@ -2007,7 +2021,7 @@ class Pacer(threading.Thread):
 WEB_GROUP = {"research", "web_search", "web_fetch", "find_images", "download"}   # one permission: they all go online the same way
 
 INSTANT = {"/models", "/memory", "/ram", "/usage", "/status", "/shells", "/tools", "/help", "/checkup", "/doctor", "/more", "/copy"}
-PANEL = {"/memory", "/ram", "/usage", "/status", "/shells", "/tools", "/help", "/checkup", "/doctor"}   # shown on a screen of their own
+PANEL = {"/memory", "/ram", "/usage", "/models", "/status", "/shells", "/tools", "/help", "/checkup", "/doctor"}   # shown on a screen of their own
 
 
 class PosixKeys:
