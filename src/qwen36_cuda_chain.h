@@ -3163,15 +3163,22 @@ static int q36cc_paged_at(void) {
     }
     return T;
 }
-/* the paged KV's format where SPARECORE_KV_PAGED_Q is unset: SPARECORE_KV4_DEFAULT=1 makes it 4 (sc_kv4: 4-bit keys
- * per channel, 4-bit rotated values, 3.4x smaller than float16) on a model whose every layer is attention and whose
- * heads the kernels take; else int8. A hybrid model (Qwen3.6: 10 of 40 layers attention) keeps int8: kv4 lost 6% of
- * its top-1 tokens there in the 2027-01-01 simulation, against 3% (the same as int8's) on Qwen3-Coder-30B. */
+/* the paged KV's format where SPARECORE_KV_PAGED_Q is unset: kv4 (sc_kv4: 4-bit keys per channel, 4-bit rotated
+ * values, the newest 128 positions float16; 3.4x smaller than float16) on the Qwen3 family measured with it, a GGUF of
+ * architecture qwen3 or qwen3moe whose every layer is attention (Qwen3-4B, Qwen3-Coder-30B-A3B, Qwen3-30B-A3B), and
+ * int8 on everything else. Measured 2027-01-01: Qwen3-Coder-30B at 4K, kv4 against float16 KV, the same prompt speed and
+ * decode speed and the same greedy text (engine), KL 0.0035 and top-1 96.9% against int8's 96.9% (simulation);
+ * Qwen3-4B at 4K KL 0.0028, perplexity unchanged (engine). Qwen3.6 (qwen35moe, 10 of 40 layers attention) keeps int8:
+ * kv4 kept 93.8% of its top-1 tokens there (simulation). SPARECORE_KV4_DEFAULT=0 keeps int8 everywhere, =1 takes kv4
+ * on any all-attention model the kernels take. */
 static void q36cc_paged_pick(const Cfg *c) {
     const char *e = getenv("SPARECORE_KV4_DEFAULT");
     int all = 1;
     for (int i = 0; i < c->n_layers; i++) all &= c->is_attn[i] != 0;
-    g_q36cc_paged_dflt = e && *e == '1' && all && q36cc_kv4_able(c) ? 4 : 8;
+    const char *arch = g_gguf ? gguf_get_str(&g_gg, "general.architecture") : NULL;
+    const int fam = arch && (!strcmp(arch, "qwen3") || !strcmp(arch, "qwen3moe"));
+    const int on = e && *e ? *e == '1' : fam;
+    g_q36cc_paged_dflt = on && all && q36cc_kv4_able(c) ? 4 : 8;
 }
 /* whether this chain and model can run the paged KV at all (the kernels' and the one copy's conditions) */
 static int q36cc_paged_able(Q36CChain *ch, Model *m) {
